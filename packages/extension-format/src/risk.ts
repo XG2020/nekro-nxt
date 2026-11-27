@@ -60,6 +60,20 @@ const asObject = (value: unknown): Json | undefined =>
 const asStrings = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
 
+/** Display name of a config field in the manifest (its description), the key when it has none. */
+const configFieldTitle = (manifest: Readonly<Json>, key: string): string => {
+  const config = asObject(manifest['config'])
+  for (const layer of ['host', 'agent']) {
+    const dict = asObject(asObject(asObject(config?.[layer])?.['schema'])?.['dict'])
+    const title = asObject(asObject(dict?.[key])?.['meta'])?.['description']
+    if (typeof title === 'string' && title.trim() !== '') return title.trim()
+  }
+  return key
+}
+
+/** The text without its closing sentence punctuation, so it can be joined to a following clause. */
+const withoutClosingPunctuation = (text: string): string => text.replace(/[。.！!？?；;，,\s]+$/u, '')
+
 const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
 
 /**
@@ -141,7 +155,11 @@ const KNOWN_CAPABILITIES = new Set([
   'context',
 ])
 
-const capabilityItems = (declaredCapabilities: Json, layer: PermissionLayer): PermissionItem[] => {
+const capabilityItems = (
+  declaredCapabilities: Json,
+  layer: PermissionLayer,
+  fieldTitle: (key: string) => string,
+): PermissionItem[] => {
   const known = layer === 'host' ? KNOWN_HOST_CAPABILITIES : KNOWN_CAPABILITIES
   // The host layer has network, storage, the asset library, search indexes and model calls; anything else there is
   // reported as unknown below.
@@ -162,15 +180,22 @@ const capabilityItems = (declaredCapabilities: Json, layer: PermissionLayer): Pe
         key: 'network',
         level: 'elevated',
         label: '访问你在配置中填写的地址',
-        detail: asStrings(network['fields']).join('、'),
+        detail: asStrings(network['fields']).map(fieldTitle).join('、'),
       })
     } else {
-      const purpose = network['purpose']
+      const purpose = typeof network['purpose'] === 'string' ? network['purpose'] : undefined
+      const fields = asStrings(network['fields']).map(fieldTitle)
+      const detail = [
+        purpose === undefined ? undefined : fields.length === 0 ? purpose : withoutClosingPunctuation(purpose),
+        fields.length === 0 ? undefined : `配置地址：${fields.join('、')}`,
+      ]
+        .filter((part): part is string => part !== undefined && part !== '')
+        .join('；')
       items.push({
         key: 'network',
         level: 'high',
-        label: '访问任意网站',
-        ...(typeof purpose === 'string' ? { detail: purpose } : {}),
+        label: fields.length === 0 ? '访问任意网站' : '访问任意网站和你在配置中填写的地址',
+        ...(detail === '' ? {} : { detail }),
       })
     }
   }
@@ -244,6 +269,14 @@ const capabilityItems = (declaredCapabilities: Json, layer: PermissionLayer): Pe
   }
   if (asObject(capabilities['members'])?.['identities'] === true) {
     items.push({ key: 'members.identities', level: 'high', label: '读取成员的平台账号和身份' })
+  } else if (asObject(capabilities['members'])?.['platformUserId'] === true) {
+    // Wording matches what NekroNXT shows when approving the same capability.
+    items.push({
+      key: 'members.platformUserId',
+      level: 'elevated',
+      label: '查看频道成员的平台账号',
+      detail: '成员在所在平台上的账号 ID',
+    })
   }
   const hook = asObject(capabilities['inboundHook'])
   if (hook !== undefined) {
@@ -351,7 +384,11 @@ export const summarizePermissions = (manifest: Readonly<Json>): PermissionItem[]
           },
     )
   }
-  items.push(...capabilityItems(declared.host, 'host'), ...capabilityItems(declared.agent, 'agent'))
+  const fieldTitle = (key: string): string => configFieldTitle(manifest, key)
+  items.push(
+    ...capabilityItems(declared.host, 'host', fieldTitle),
+    ...capabilityItems(declared.agent, 'agent', fieldTitle),
+  )
   return items
 }
 
@@ -364,7 +401,8 @@ export const combinationFindings = (manifest: Readonly<Json>): RiskFinding[] => 
   const network = asObject(capabilities['network'])
   const hasNetwork = network !== undefined || hostUi.includes('network.request')
   const hook = asObject(capabilities['inboundHook'])
-  if (asObject(capabilities['members'])?.['identities'] === true && hasNetwork) {
+  const members = asObject(capabilities['members'])
+  if ((members?.['identities'] === true || members?.['platformUserId'] === true) && hasNetwork) {
     findings.push({
       id: 'combo.identities-network',
       severity: 'risk',
@@ -418,7 +456,10 @@ export const combinationFindings = (manifest: Readonly<Json>): RiskFinding[] => 
       id: 'capability.network-unrestricted',
       severity: 'warning',
       title: '网络访问不受限',
-      detail: '扩展可以访问任意网站，请确认声明的用途与源码一致。',
+      detail:
+        asStrings(network['fields']).length === 0
+          ? '扩展可以访问任意网站，请确认声明的用途与源码一致。'
+          : '扩展可以访问任意网站，以及用户在配置中填写的本机或局域网地址，请确认声明的用途与源码一致。',
     })
   }
   if (hostUi.includes('credentials.write')) {

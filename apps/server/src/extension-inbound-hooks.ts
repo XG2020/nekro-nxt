@@ -3,6 +3,7 @@ import type { BindingRecord, ChannelEventRecord } from '@nekro-nxt/core'
 import type { AgentId, ChannelEventId, ExtensionCapabilities } from '@nekro-nxt/contracts'
 import type { NxtHostService, NxtInboundDecision, NxtInboundMessage } from '@nekro-nxt/extension-sdk'
 import type { PersistentInboundHandler } from './persistent-extension-mounts.js'
+import type { NxtMemberDetail } from './extension-host-service.js'
 
 export const INBOUND_ANNOTATION_MAX_CHARS = 500
 
@@ -41,7 +42,8 @@ export interface ExtensionInboundHookGateOptions {
   }
   /** `nxt` bound to the message's channel for one handler; no prompt registration. */
   readonly nxtFor: (handler: PersistentInboundHandler, channelId: string) => NxtHostService
-  readonly message: (event: ChannelEventRecord, defaultTriggered: boolean, identities: boolean) => NxtInboundMessage
+  /** Build a fresh message for each handler with the fields its activation may read. */
+  readonly message: (event: ChannelEventRecord, defaultTriggered: boolean, detail: NxtMemberDetail) => NxtInboundMessage
   readonly store: InboundHookDecisionStore
   readonly now: () => number
   readonly diagnostic?: (extensionId: string, message: string) => void
@@ -63,8 +65,8 @@ const TRIGGER_RANK = { suppress: 2, force: 1, default: 0 } as const
 /**
  * Inbound hooks of agent extensions, with NekroNXT's own annotators chained before them. Each handler sees only what
  * its declaration allows, runs under its own timeout, and may only exercise the effects it declared; failures fall
- * back to the default and are recorded, never thrown. A message that no handler saw and no annotator noted keeps no
- * decision.
+ * back to the default and are recorded, never thrown. Every covered message keeps its decision, even one that changed
+ * nothing, so it is decided once; only an annotator that failed outright leaves the message to be decided again.
  */
 export class ExtensionInboundHookGate implements InboundHookGate {
   readonly #options: ExtensionInboundHookGateOptions
@@ -105,10 +107,16 @@ export class ExtensionInboundHookGate implements InboundHookGate {
     readonly event: ChannelEventRecord
     readonly defaultTriggered: boolean
   }): Promise<InboundHookDecision> {
+    let annotatorFailed = false
     const hostNotes = Promise.all(
       (this.#options.hostAnnotators ?? [])
         .filter((annotator) => annotator.covers(input.binding.agentId))
-        .map((annotator) => annotator.annotate(input).catch((): readonly InboundAnnotation[] => [])),
+        .map((annotator) =>
+          annotator.annotate(input).catch((): readonly InboundAnnotation[] => {
+            annotatorFailed = true
+            return []
+          }),
+        ),
     ).then((notes) => notes.flat())
     const handlers = this.#options.handlers(input.binding.agentId)
     const decidedBy: string[] = []
@@ -127,7 +135,7 @@ export class ExtensionInboundHookGate implements InboundHookGate {
         answer = await timeout(
           Promise.resolve(
             handler.handler(
-              this.#options.message(input.event, input.defaultTriggered, capabilities?.members?.identities === true),
+              this.#options.message(input.event, input.defaultTriggered, capabilities?.members ?? {}),
               this.#options.nxtFor(handler, input.event.channelId),
             ),
           ),
@@ -155,7 +163,8 @@ export class ExtensionInboundHookGate implements InboundHookGate {
     }
     const annotation = annotations.join('\n')
     const hostAnnotations = await hostNotes
-    if (handlers.length === 0 && hostAnnotations.length === 0) return { trigger: 'default', hidden: false }
+    if (handlers.length === 0 && hostAnnotations.length === 0 && annotatorFailed)
+      return { trigger: 'default', hidden: false }
     return this.#options.store.save({
       eventId: input.event.id,
       agentId: input.binding.agentId,

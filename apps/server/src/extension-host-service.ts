@@ -3,6 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Cron } from 'croner'
 import { createHmac, randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { parseFeed, parseHtml, renderSvg } from './extension-render-parse.js'
 import {
@@ -17,6 +19,7 @@ import {
   EXTENSION_FILES_DEFAULT_CACHE_QUOTA_BYTES,
   EXTENSION_FILES_DEFAULT_TEMP_QUOTA_BYTES,
   EXTENSION_MEMBER_IDENTITIES_SDK_LEVEL,
+  EXTENSION_MEMBER_PLATFORM_ID_SDK_LEVEL,
   EXTENSION_STORAGE_DEFAULT_QUOTA_BYTES,
   JsonValueSchema,
   type ExtensionCapabilities,
@@ -67,6 +70,7 @@ import {
 } from './extension-files.js'
 import type { CommandArgument, CommandProfiles } from './command-profiles.js'
 import type { AudioFormat, ConvertFormat, MediaToolkit } from './media-toolkit.js'
+import { WorkFolderAccessError } from './confined-program.js'
 import type { SpeechService } from './speech-service.js'
 
 /** Service name extensions declare in `inject`. Not a DSH private Service, so isolation never hides it. */
@@ -96,8 +100,8 @@ export interface NxtServiceBinding {
   /** Host configuration of an agent binding; secrets declared in `config.host` resolve from it. */
   readonly hostConfig?: () => JsonValue
   /**
-   * The part of `config` a person entered, when not all of it was: under `network.mode: 'config'` only addresses in
-   * these values may reach private networks. Dynamic runs set it, since the agent provides their other values.
+   * The part of `config` a person entered, when not all of it was: only addresses in these values of the fields
+   * `network.fields` names may reach private networks. Dynamic runs set it, since the agent provides their other values.
    */
   readonly userEnteredConfig?: () => JsonValue
   /**
@@ -106,11 +110,6 @@ export interface NxtServiceBinding {
    */
   readonly declaredSecrets: () => { readonly config: readonly string[]; readonly hostConfig: readonly string[] }
 }
-
-export const memberIdentitiesAllowed = (binding: NxtServiceBinding): boolean =>
-  binding.mode === 'activation' &&
-  (binding.sdk ?? 7) >= EXTENSION_MEMBER_IDENTITIES_SDK_LEVEL &&
-  binding.capabilities()?.members?.identities === true
 
 const configRecord = (value: JsonValue | undefined): Readonly<Record<string, JsonValue>> =>
   value !== null && value !== undefined && typeof value === 'object' && !Array.isArray(value) ? value : {}
@@ -157,7 +156,11 @@ export interface NxtStorageBackend {
 export type NxtEgressPolicy =
   | { readonly mode: 'domains'; readonly domains: readonly string[] }
   | { readonly mode: 'config'; readonly hosts: readonly string[]; readonly privateHosts?: readonly string[] }
-  | { readonly mode: 'unrestricted' }
+  | {
+      readonly mode: 'unrestricted'
+      readonly hosts?: readonly string[]
+      readonly privateHosts?: readonly string[]
+    }
 
 export interface NxtDownloadTarget {
   readonly path: string
@@ -216,7 +219,7 @@ export interface NxtServiceBackends {
   readonly createAsset: (channelId: string, input: NxtAssetCreateInput) => Promise<NxtAssetRecord>
   readonly callContext: (binding: NxtServiceBinding) => Promise<NxtCallContext>
   readonly members: {
-    describe(channelId: string, memberId: string, identities?: boolean): Promise<NxtMemberSummary | undefined>
+    describe(channelId: string, memberId: string, detail?: NxtMemberDetail): Promise<NxtMemberSummary | undefined>
   }
   readonly platform: {
     /** The Adapter of the channel, its raw-API support and the typed actions valid for this channel kind. */
@@ -248,9 +251,14 @@ export interface NxtServiceBackends {
   readonly history: {
     list(
       channelId: string,
-      options: { readonly limit: number; readonly before?: string; readonly identities?: boolean },
+      options: { readonly limit: number; readonly before?: string } & NxtMemberDetail,
     ): Promise<{ readonly messages: readonly NxtHistoryMessage[]; readonly next?: string }>
-    search(channelId: string, query: string, limit: number, identities?: boolean): Promise<readonly NxtHistoryMessage[]>
+    search(
+      channelId: string,
+      query: string,
+      limit: number,
+      detail?: NxtMemberDetail,
+    ): Promise<readonly NxtHistoryMessage[]>
   }
   readonly library: ExtensionLibrary
   /** Work files; dynamic runs and verification use a throwaway directory. */
@@ -341,6 +349,27 @@ export class NxtCapabilityError extends Error {
 
 const DYNAMIC_RENDER_TIMEOUT_MS = 2000
 /** Extension static sections sit after the product's own channel and communication policy sections. */
+/** What member summaries handed to one extension include beyond id, name and relation. */
+export interface NxtMemberDetail {
+  /** Include the account id without the connection's stable identity id. */
+  readonly platformUserId?: boolean | undefined
+  /** Include both the account id and the stable identity id. */
+  readonly identities?: boolean | undefined
+}
+
+export const memberDetailForBinding = (binding: NxtServiceBinding): NxtMemberDetail => {
+  const members = binding.capabilities()?.members
+  const sdk = binding.sdk ?? 7
+  return {
+    platformUserId:
+      (binding.mode === 'activation' || binding.mode === 'verification') &&
+      sdk >= EXTENSION_MEMBER_PLATFORM_ID_SDK_LEVEL &&
+      members?.platformUserId === true,
+    identities:
+      binding.mode === 'activation' && sdk >= EXTENSION_MEMBER_IDENTITIES_SDK_LEVEL && members?.identities === true,
+  }
+}
+
 const STATIC_SECTION_ORDER = 30
 const DYNAMIC_CONTEXT_ORDER = 900
 
@@ -375,16 +404,17 @@ const configHosts = (config: JsonValue, fields: readonly string[]): readonly str
 const egressPolicy = (binding: NxtServiceBinding): NxtEgressPolicy => {
   const network = requireCapability(binding, 'network', 'network（出站网络）')
   if (network.mode === 'domains') return { mode: 'domains', domains: network.domains }
-  if (network.mode === 'config') {
-    return {
-      mode: 'config',
-      hosts: configHosts(binding.config(), network.fields),
-      ...(binding.userEnteredConfig === undefined
-        ? {}
-        : { privateHosts: configHosts(binding.userEnteredConfig(), network.fields) }),
-    }
+  const fields = network.fields
+  if (fields === undefined) return { mode: 'unrestricted' }
+  // The same hosts in both modes: what the named fields hold now, and of those only what a person entered may reach
+  // a private network.
+  const hosts = {
+    hosts: configHosts(binding.config(), fields),
+    ...(binding.userEnteredConfig === undefined
+      ? {}
+      : { privateHosts: configHosts(binding.userEnteredConfig(), fields) }),
   }
-  return { mode: 'unrestricted' }
+  return network.mode === 'config' ? { mode: 'config', ...hosts } : { mode: 'unrestricted', ...hosts }
 }
 
 const STORAGE_KEY_PATTERN = /^[\p{L}\p{N}._:/-]{1,256}$/u
@@ -767,6 +797,8 @@ const resolveInput = async (
 /**
  * Runs `work` in a fresh work folder of the extension and turns the files it reports into temporary work files of the
  * extension (counted against its temp quota). If importing fails part way, the files already imported are removed.
+ * Where the Windows sandbox cannot grant the work folder under the data root, the call runs once more in the system
+ * temp folder; its outputs are then copied rather than moved into the extension's files.
  */
 const withOutputs = async <Result>(
   binding: NxtServiceBinding,
@@ -777,19 +809,27 @@ const withOutputs = async <Result>(
   ) => Promise<Result>,
 ): Promise<Result> => {
   const quota = filesQuota(binding)
-  const folder = await backends.files.workDirectory(binding.ownerKey)
-  const kept: string[] = []
+  const attempt = async (folder: { readonly path: string; dispose(): Promise<void> }): Promise<Result> => {
+    const kept: string[] = []
+    try {
+      return await work(folder.path, async (hostPath, mediaType) => {
+        const file = await backends.files.importPath(binding.ownerKey, hostPath, { mediaType, move: true }, quota)
+        kept.push(file.fileId)
+        return { fileId: file.fileId, byteSize: file.byteSize }
+      })
+    } catch (error) {
+      await Promise.all(kept.map((fileId) => backends.files.delete(binding.ownerKey, fileId)))
+      throw error
+    } finally {
+      await folder.dispose()
+    }
+  }
   try {
-    return await work(folder.path, async (hostPath, mediaType) => {
-      const file = await backends.files.importPath(binding.ownerKey, hostPath, { mediaType, move: true }, quota)
-      kept.push(file.fileId)
-      return { fileId: file.fileId, byteSize: file.byteSize }
-    })
+    return await attempt(await backends.files.workDirectory(binding.ownerKey))
   } catch (error) {
-    await Promise.all(kept.map((fileId) => backends.files.delete(binding.ownerKey, fileId)))
-    throw error
-  } finally {
-    await folder.dispose()
+    if (!(error instanceof WorkFolderAccessError)) throw error
+    const fallback = await mkdtemp(path.join(tmpdir(), 'nekro-nxt-work-'))
+    return await attempt({ path: fallback, dispose: () => rm(fallback, { recursive: true, force: true }) })
   }
 }
 
@@ -1166,9 +1206,7 @@ const credentialPlaceholders = (binding: NxtServiceBinding, backends: NxtService
         if (backends.requestSecret === undefined) throw new NxtCapabilityError('这里不能使用凭据占位符。')
         const secret = await backends.requestSecret(binding, key, targetHost)
         if (secret === undefined) {
-          throw new NxtCapabilityError(
-            `凭据字段 ${key} 还没有设置，或者绑定的凭据不对当前智能体开放。${unsetSecretStep(binding, key)}`,
-          )
+          throw new NxtCapabilityError(`凭据字段 ${key} 还没有填写，请求没有发出去。${unsetSecretStep(binding, key)}`)
         }
         secrets.push({ token, ...secret })
       }
@@ -1177,7 +1215,10 @@ const credentialPlaceholders = (binding: NxtServiceBinding, backends: NxtService
   }
 }
 
-/** `secrets.get`; a key that is not a declared secret field is logged, since it can never resolve. */
+/**
+ * `secrets.get`; a key that is not a declared secret field is logged, since it can never resolve. An unset field is
+ * `undefined`; a bound credential code may not read throws with the reason.
+ */
 const readSecret = async (
   binding: NxtServiceBinding,
   backends: NxtServiceBackends,
@@ -1435,7 +1476,7 @@ export const createNxtHostService = (
       current: () => backends.callContext(binding),
     },
     members: {
-      describe: (memberId) => backends.members.describe(binding.channelId, memberId, memberIdentitiesAllowed(binding)),
+      describe: (memberId) => backends.members.describe(binding.channelId, memberId, memberDetailForBinding(binding)),
     },
     history: {
       async list(options) {
@@ -1444,14 +1485,14 @@ export const createNxtHostService = (
         return backends.history.list(binding.channelId, {
           limit,
           ...(options?.before === undefined ? {} : { before: options.before }),
-          identities: memberIdentitiesAllowed(binding),
+          ...memberDetailForBinding(binding),
         })
       },
       async search(query, options) {
         requireCapability(binding, 'history', 'history（读取频道聊天记录）')
         if (!query.trim()) throw new NxtCapabilityError('搜索内容不能为空。')
         const limit = Math.min(Math.max(Math.trunc(options?.limit ?? 20), 1), 100)
-        return backends.history.search(binding.channelId, query, limit, memberIdentitiesAllowed(binding))
+        return backends.history.search(binding.channelId, query, limit, memberDetailForBinding(binding))
       },
     },
     platform: {

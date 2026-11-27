@@ -12,6 +12,7 @@ import {
   EXTENSION_OUTBOUND_SDK_LEVEL,
   EXTENSION_FILES_SDK_LEVEL,
   EXTENSION_MEMBER_IDENTITIES_SDK_LEVEL,
+  EXTENSION_MEMBER_PLATFORM_ID_SDK_LEVEL,
   ExtensionPermissionsSchema,
   outboundProcessesBeforeSend,
   requiredExtensionSdkLevel,
@@ -155,9 +156,29 @@ describe('extensionCapabilitiesExpand', () => {
       { network: { mode: 'unrestricted', purpose: '另一种说法' } },
       false,
     ],
+    [
+      'address field added to unrestricted',
+      { network: { mode: 'unrestricted', purpose: '读取任意链接' } },
+      { network: { mode: 'unrestricted', purpose: '读取任意链接', fields: ['baseUrl'] } },
+      true,
+    ],
+    [
+      'config with the same field raised to unrestricted',
+      { network: { mode: 'config', fields: ['baseUrl'] } },
+      { network: { mode: 'unrestricted', purpose: '读取任意链接', fields: ['baseUrl'] } },
+      true,
+    ],
+    [
+      'address field dropped from unrestricted',
+      { network: { mode: 'unrestricted', purpose: '读取任意链接', fields: ['baseUrl', 'mirror'] } },
+      { network: { mode: 'unrestricted', purpose: '读取任意链接', fields: ['mirror'] } },
+      false,
+    ],
     ['new storage scope', { storage: { scopes: ['agent'] } }, { storage: { scopes: ['agent', 'shared'] } }, true],
     ['quota only', { storage: { scopes: ['agent'] } }, { storage: { scopes: ['agent'], quotaBytes: 4096 } }, false],
     ['history added', {}, { history: { read: true } }, true],
+    ['member platform accounts added', {}, { members: { platformUserId: true } }, true],
+    ['member platform accounts dropped', { members: { platformUserId: true } }, {}, false],
     [
       'new platform action',
       { platform: { actions: [{ adapter: 'onebot', action: 'like_member' }] } },
@@ -317,7 +338,25 @@ describe('summarizeExtensionCapabilities', () => {
     ])
     expect(
       summarizeExtensionCapabilities(caps({ network: { mode: 'unrestricted', purpose: '打开任意链接' } }))[0],
-    ).toMatchObject({ risk: 'high', detail: '打开任意链接' })
+    ).toMatchObject({ risk: 'high', label: '访问任意公网地址', detail: '打开任意链接' })
+    expect(
+      summarizeExtensionCapabilities(
+        caps({ network: { mode: 'unrestricted', purpose: '下载生成的图片', fields: ['baseUrl'] } }),
+        { fieldTitle: (key) => (key === 'baseUrl' ? '服务地址' : key) },
+      )[0],
+    ).toEqual({
+      key: 'network',
+      risk: 'high',
+      label: '访问任意公网地址和你在配置中填写的地址',
+      detail: '下载生成的图片；配置地址：服务地址',
+    })
+    expect(
+      summarizeExtensionCapabilities(
+        caps({ network: { mode: 'unrestricted', purpose: '下载生成的图片。', fields: ['baseUrl'] } }),
+        { fieldTitle: () => '服务地址' },
+      )[0]?.detail,
+    ).toBe('下载生成的图片；配置地址：服务地址')
+    expect(() => caps({ network: { mode: 'unrestricted', purpose: '下载生成的图片', fields: [] } })).toThrow()
   })
 })
 
@@ -549,6 +588,57 @@ describe('work files, asset reads and high-detail tool images', () => {
     ).toBe(8)
     expect(EXTENSION_FILES_SDK_LEVEL).toBe(14)
   })
+
+  it('needs SDK level 16 for address fields under unrestricted network access', () => {
+    for (const layer of ['agent', 'host'] as const) {
+      expect(
+        requiredExtensionSdkLevel(
+          ExtensionPermissionsSchema.parse({
+            [layer]: { files: {}, network: { mode: 'unrestricted', purpose: '下载生成的图片', fields: ['baseUrl'] } },
+          }),
+        ),
+      ).toEqual({ level: 16, capabilities: ['任意网络下的配置地址'] })
+    }
+    expect(
+      requiredExtensionSdkLevel(
+        ExtensionPermissionsSchema.parse({ agent: { network: { mode: 'unrestricted', purpose: '下载生成的图片' } } }),
+      ).level,
+    ).toBe(7)
+  })
+})
+
+describe('member platform accounts', () => {
+  it('accepts only platformUserId: true', () => {
+    expect(caps({ members: { platformUserId: true } }).members).toEqual({ platformUserId: true })
+    expect(() => caps({ members: { platformUserId: false } })).toThrow()
+    expect(() => caps({ members: {} })).toThrow()
+    expect(() => ExtensionPermissionsSchema.parse({ host: { members: { platformUserId: true } } })).toThrow()
+  })
+
+  it('lists it as a sensitive permission that names what the extension sees', () => {
+    expect(summarizeExtensionCapabilities(caps({ members: { platformUserId: true } }))).toEqual([
+      {
+        key: 'members.platformUserId',
+        risk: 'sensitive',
+        label: '查看频道成员的平台账号',
+        detail: '成员在所在平台上的账号 ID',
+      },
+    ])
+  })
+
+  it('needs SDK level 17, above every other capability', () => {
+    expect(EXTENSION_MEMBER_PLATFORM_ID_SDK_LEVEL).toBe(17)
+    expect(
+      requiredExtensionSdkLevel(
+        ExtensionPermissionsSchema.parse({
+          agent: {
+            members: { platformUserId: true },
+            network: { mode: 'unrestricted', purpose: '下载生成的图片', fields: ['baseUrl'] },
+          },
+        }),
+      ),
+    ).toEqual({ level: 17, capabilities: ['成员的平台账号'] })
+  })
 })
 
 describe('member identities', () => {
@@ -564,6 +654,13 @@ describe('member identities', () => {
     ['adding identities', {}, { members: { identities: true } }, true],
     ['keeping identities', { members: { identities: true } }, { members: { identities: true } }, false],
     ['removing identities', { members: { identities: true } }, {}, false],
+    [
+      'adding identity to account access',
+      { members: { platformUserId: true } },
+      { members: { identities: true } },
+      true,
+    ],
+    ['keeping just account access', { members: { identities: true } }, { members: { platformUserId: true } }, false],
   ])('approval covers %s', (_name, previous, next, expands) => {
     expect(extensionCapabilitiesExpand(caps(previous), caps(next))).toBe(expands)
   })

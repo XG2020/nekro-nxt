@@ -12,9 +12,16 @@ import { z } from 'zod'
  * long-running tools (`timeoutSeconds`, `execute(args, { signal, progress })`), media processing (`media`), command
  * profiles (`commands`) and speech to text (`speech`).
  * Level 15 adds downloads into work files (`files.fromUrl`).
- * Level 16 adds declared member platform identities.
+ * Level 16 adds address fields to `network.mode: 'unrestricted'`, so addresses a person entered may be private.
+ * Level 17 adds members' platform account ids (`members.platformUserId`) to the member summaries an extension sees.
  */
-export const EXTENSION_SDK_LEVEL = 16
+export const EXTENSION_SDK_LEVEL = 17
+
+/** `members: { platformUserId: true }` needs this level. */
+export const EXTENSION_MEMBER_PLATFORM_ID_SDK_LEVEL = 17
+
+/** `network: { mode: 'unrestricted', fields }` needs this level. */
+export const EXTENSION_UNRESTRICTED_FIELDS_SDK_LEVEL = 16
 
 /** Declared and approved member platform identities. */
 export const EXTENSION_MEMBER_IDENTITIES_SDK_LEVEL = 16
@@ -58,7 +65,8 @@ export const EXTENSION_SDK_RELEASES: readonly { readonly level: number; readonly
   { level: 13, version: '0.7.0' },
   { level: 14, version: '0.8.0' },
   { level: 15, version: '0.8.1' },
-  { level: 16, version: '0.8.2' },
+  { level: 16, version: '0.10.0' },
+  { level: 17, version: '0.11.0' },
 ]
 
 /** The oldest NekroNXT version that supports `level`; undefined for a level no release supports yet. */
@@ -81,6 +89,8 @@ export const ExtensionNetworkDomainSchema = z
     message: '网络域名必须是 api.example.com 或 *.example.com 形式，不含协议、端口和路径。',
   })
 
+const ExtensionNetworkFieldsSchema = z.array(z.string().trim().min(1).max(64)).min(1).max(8)
+
 export const ExtensionNetworkCapabilitySchema = z.discriminatedUnion('mode', [
   z
     .object({
@@ -92,7 +102,7 @@ export const ExtensionNetworkCapabilitySchema = z.discriminatedUnion('mode', [
     .object({
       mode: z.literal('config'),
       /** Top-level config fields whose current value is a URL or host the user typed. */
-      fields: z.array(z.string().trim().min(1).max(64)).min(1).max(8),
+      fields: ExtensionNetworkFieldsSchema,
     })
     .strict(),
   z
@@ -100,6 +110,11 @@ export const ExtensionNetworkCapabilitySchema = z.discriminatedUnion('mode', [
       mode: z.literal('unrestricted'),
       /** Shown to the user next to the risk acknowledgement. */
       purpose: z.string().trim().min(4).max(200),
+      /**
+       * Config fields holding a service address, read as in `config` mode: any public host is reachable anyway, and the
+       * addresses a person entered here may also be on this machine or the local network (level 16).
+       */
+      fields: ExtensionNetworkFieldsSchema.optional(),
     })
     .strict(),
 ])
@@ -291,6 +306,16 @@ export type ExtensionFilesCapability = z.output<typeof ExtensionFilesCapabilityS
 /** Tool result pictures with `detail: 'high'` reach the model at up to 2048 px on the long side. */
 export const ExtensionToolImagesCapabilitySchema = z.object({ highDetail: z.literal(true) }).strict()
 export type ExtensionToolImagesCapability = z.output<typeof ExtensionToolImagesCapabilitySchema>
+
+/**
+ * `platformUserId`: member summaries handed to the extension (call context, history, member lookups, inbound hooks)
+ * carry the member's account id on the platform, such as a QQ number. Without it the field is absent.
+ */
+export const ExtensionMembersCapabilitySchema = z
+  .object({ platformUserId: z.literal(true).optional(), identities: z.literal(true).optional() })
+  .strict()
+  .refine((members) => members.platformUserId === true || members.identities === true, '请选择要读取的成员信息。')
+export type ExtensionMembersCapability = z.output<typeof ExtensionMembersCapabilitySchema>
 
 /**
  * Add-ons (附加功能) whose capability an extension can use. The ids match `AddonIdSchema` in host-api; they are
@@ -521,10 +546,7 @@ export const ExtensionCapabilitiesSchema = z
       .object({ read: z.literal(true) })
       .strict()
       .optional(),
-    members: z
-      .object({ identities: z.literal(true) })
-      .strict()
-      .optional(),
+    members: ExtensionMembersCapabilitySchema.optional(),
     inboundHook: ExtensionInboundHookCapabilitySchema.optional(),
     outbound: ExtensionOutboundCapabilitySchema.optional(),
     jobs: ExtensionJobsCapabilitySchema.optional(),
@@ -618,6 +640,10 @@ const networkExpands = (
   if (next.mode === 'config' && previous.mode === 'config') {
     return next.fields.some((field) => !previous.fields.includes(field))
   }
+  if (next.mode === 'unrestricted' && previous.mode === 'unrestricted') {
+    // New address fields let the extension reach more of the local network.
+    return (next.fields ?? []).some((field) => !(previous.fields ?? []).includes(field))
+  }
   return false
 }
 
@@ -658,6 +684,12 @@ export const extensionCapabilitiesExpand = (
   }
   if (next.history !== undefined && previous?.history === undefined) return true
   if (next.members?.identities === true && previous?.members?.identities !== true) return true
+  if (
+    next.members?.platformUserId === true &&
+    previous?.members?.platformUserId !== true &&
+    previous?.members?.identities !== true
+  )
+    return true
   const platformKey = ({ adapter, action }: { readonly adapter: string; readonly action: string }) =>
     `${adapter}:${action}`
   const previousActions = new Set((previous?.platform?.actions ?? []).map(platformKey))
@@ -764,7 +796,15 @@ export const summarizeExtensionCapabilities = (
       detail: network.fields.map((field) => options.fieldTitle?.(field) ?? field).join('、'),
     })
   } else if (network?.mode === 'unrestricted') {
-    items.push({ key: 'network', risk: 'high', label: '访问任意公网地址', detail: network.purpose })
+    items.push({
+      key: 'network',
+      risk: 'high',
+      label: network.fields === undefined ? '访问任意公网地址' : '访问任意公网地址和你在配置中填写的地址',
+      detail:
+        network.fields === undefined
+          ? network.purpose
+          : `${network.purpose.replace(/[。.！!？?；;，,\s]+$/u, '')}；配置地址：${network.fields.map((field) => options.fieldTitle?.(field) ?? field).join('、')}`,
+    })
   }
   if (capabilities.storage !== undefined && options.layer === 'host') {
     items.push({ key: 'storage', risk: 'normal', label: '在本机保存扩展数据，页面与启用它的智能体共用' })
@@ -854,7 +894,13 @@ export const summarizeExtensionCapabilities = (
       label: '读取成员的平台账号和身份',
       detail: '可关联同一连接的不同频道中的成员',
     })
-  }
+  } else if (capabilities.members?.platformUserId === true)
+    items.push({
+      key: 'members.platformUserId',
+      risk: 'sensitive',
+      label: '查看频道成员的平台账号',
+      detail: '成员在所在平台上的账号 ID',
+    })
   const hook = capabilities.inboundHook
   if (hook !== undefined) {
     const effects = [

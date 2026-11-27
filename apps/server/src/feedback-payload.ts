@@ -64,7 +64,7 @@ export const redactFeedbackText = (text: string, context: FeedbackRedactionConte
   result = result
     .replace(/file:\/\/[^\s<>"']+/giu, '<本机路径>')
     .replace(
-      /(^|[\s("'`=])(?:\/(?:Users|home|root|data|tmp|var|etc|opt|private|mnt|Volumes|workspace|workspaces)\/[^\s<>"']*|[A-Za-z]:[\\/][^\s<>"']*|\\\\[^\s\\]+\\[^\s<>"']*)/gu,
+      /(^|[\s("'`=:])(?:\/(?:Users|home|root|data|tmp|var|etc|opt|private|mnt|Volumes|workspace|workspaces)\/[^\s<>"']*|[A-Za-z]:[\\/][^\s<>"']*|\\\\[^\s\\]+\\[^\s<>"']*)/gu,
       '$1<本机路径>',
     )
   const aliases = replacements(context)

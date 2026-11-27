@@ -69,7 +69,7 @@ describe('upgrade stopped by a full disk', () => {
   }, 30_000)
 
   it('still waits for an explicit retry when an earlier upgrade step was left unfinished', async () => {
-    const options = { ...(await fixture()), releaseId: 'synthetic-disk-space-after-step-failure' }
+    const options = { ...(await fixture()), releaseId: 'synthetic-upgrade-unfinished-step' }
     const opening = vi.spyOn(ChannelRuntime.prototype, 'openAdmission')
     opening.mockRejectedValueOnce(new Error('synthetic step failure'))
     const failedStep = await startNekroServer(options)

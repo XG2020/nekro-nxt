@@ -374,7 +374,7 @@ const safeNext = (value: string | null): string => {
   // Browsers normalize backslashes, controls and dot segments before navigating.
   const base = 'https://nxt.test'
   const target = new URL(value, base)
-  return target.origin === base && !target.pathname.startsWith('/login')
+  return target.origin === base && !target.pathname.startsWith('//') && !target.pathname.startsWith('/login')
     ? `${target.pathname}${target.search}${target.hash}`
     : '/'
 }

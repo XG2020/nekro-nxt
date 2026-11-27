@@ -44,8 +44,8 @@ npm i -D @nekro-nxt/extension-sdk
 
 | 能力 | 做什么 | 需要声明 |
 | --- | --- | --- |
-| `http` | `http.fetch` 发网络请求，响应最大 32 MiB。已经拦截内网和云元数据地址，不要绕开它直接用全局 `fetch` | `network`（限定域名，或使用配置里的地址） |
-| `secrets` | 读取配置里的凭据字段；`secrets.placeholder` 返回占位符，NekroNXT 发请求时才替换成真值 | 配置字段 `meta.role: 'secret'` |
+| `http` | `http.fetch` 发网络请求，响应最大 32 MiB。已经拦截内网和云元数据地址，不要绕开它直接用全局 `fetch` | `network`，见[网络](#网络) |
+| `secrets` | `secrets.get` 读取配置里凭据字段的原文：没填时得到 `undefined`；绑定的凭据「仅用于网络请求」或不对当前智能体开放时报错，写明凭据名称和改法。`secrets.placeholder` 返回占位符，NekroNXT 发请求时才替换成真值 | 配置字段 `meta.role: 'secret'` |
 | `storage` | JSON 键值存储，按智能体、频道、成员或共享分区 | `storage: { scopes, quotaBytes? }` |
 | `assets` | 生成、收录和读取图片等资源 | `assets` |
 | `image` | 读取图片的格式、尺寸、帧数 | `assets: { library }` |
@@ -55,7 +55,7 @@ npm i -D @nekro-nxt/extension-sdk
 | `speech` | 用附加功能里的语音识别转写 | `speech` |
 | `index` | 宿主维护的检索索引，支持语义检索 | `index: { collections }` |
 | `context` | 当前智能体、频道、最近一条入站消息 | 无 |
-| `members` | 读取频道成员的信息 | 无 |
+| `members` | 读取频道成员的信息 | 基础摘要无需权限。读取平台账号声明 `members: { platformUserId: true }`（SDK 17）并由用户批准 |
 | `history` | 只读当前频道的对话记录 | `history: { read: true }` |
 | `platform` | 调用当前频道所在平台的动作 | `platform: { actions, raw }` |
 | `jobs` | 定时任务：建、查、取消 | `jobs` |
@@ -69,6 +69,8 @@ npm i -D @nekro-nxt/extension-sdk
 
 工具的 `execute(args, { signal, progress })` 可以响应取消、报告进度；`timeoutSeconds` 设 1–900 秒的超时。工具结果可以返回图片 `{ type: 'image', assetId, label }`，交给有视觉能力的模型。
 
+已有扩展的 `members: { identities: true }`（SDK 16）继续提供平台账号和同一连接内稳定的 `identityId`。动态试运行使用基础成员摘要，启用并获准后才读取真实的平台账号。
+
 ## 权限
 
 只申请用得到的权限：
@@ -79,6 +81,20 @@ npm i -D @nekro-nxt/extension-sdk
 - 页面只用的联网写在本机层，不要写在智能体层。
 
 社区审查会逐项判断每个权限是“必要且最小”“超出需要”还是“使用可疑”，见[发布到社区](publish.md#审查)。
+
+### 网络
+
+`network` 有三种写法：
+
+| 写法 | 能访问 |
+| --- | --- |
+| `{ mode: 'domains', domains: ['api.example.com', '*.cdn.example.com'] }` | 列出的域名 |
+| `{ mode: 'config', fields: ['baseUrl'] }` | 所列配置字段里填写的地址 |
+| `{ mode: 'unrestricted', purpose, fields? }` | 任意公网地址，启用时用户要确认风险 |
+
+本机和局域网地址一律拦截，只有一种例外：`fields` 所列配置字段里用户填写的地址，主机和端口都对上时可以访问。用户把自建服务填成 `http://127.0.0.1:7860` 或局域网里的 `http://nas.local:8080`，扩展能连上；智能体代填的地址不算。重定向每一跳都重新检查。
+
+既要下载任意网址、又要连用户自建服务的扩展，用 `unrestricted` 加 `fields`，需要 `requires: { sdk: 16 }`。
 
 ## 配置
 
@@ -106,6 +122,8 @@ npm i -D @nekro-nxt/extension-sdk
 | 12–13 | 凭据占位符、出站钩子 | 0.7.0 |
 | 14 | 工作文件、媒体处理、命令、语音识别、工具超时和进度 | 0.8.0 |
 | 15 | `files.fromUrl` | 0.8.1 |
+| 16 | 任意网络下访问配置里的本机和局域网地址（`unrestricted` 加 `fields`） | 0.10.0 |
+| 17 | 读取频道成员的平台账号（`members.platformUserId`） | 0.11.0 |
 
 ## 数据迁移
 

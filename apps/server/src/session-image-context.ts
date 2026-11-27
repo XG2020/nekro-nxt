@@ -64,6 +64,15 @@ import {
   type CompactionBudget,
 } from './compaction-pressure.js'
 import { projectTokenUsage } from './token-usage.js'
+import {
+  incomingImages,
+  observedRequestImages,
+  requestImageTransport,
+  restoredImageCap,
+  trimRequestImages,
+  type RequestImageLimits,
+  type RequestImageTransport,
+} from './request-image-limit.js'
 export interface AssetAccessRepository {
   getAssetById(id: AssetRecord['id']): AssetRecord | undefined
   canAccessAsset(assetId: AssetRecord['id'], channelId: ChannelId): boolean
@@ -98,6 +107,8 @@ export interface AgentImageDiagnostics {
     readonly error?: string
   }
   readonly blockers: readonly string[]
+  /** How the main model's route sends the images already in a conversation. */
+  readonly requestImages?: RequestImageTransport
 }
 
 /**
@@ -137,6 +148,13 @@ export const DshImageMediaTypeSchema = z.enum(DSH_IMAGE_MEDIA_TYPES)
 
 /** Long side of a picture an extension tool returns at high detail. */
 export const TOOL_IMAGE_HIGH_DETAIL_MAX_SIDE = 2048
+
+/**
+ * Long side of a picture sent at auto detail. A provider's own target is its single-image limit, but providers
+ * refuse larger pictures once one request carries many of them (Anthropic: 2000 px past 20 images), and one such
+ * picture in a long channel history then fails every later request.
+ */
+export const REQUEST_IMAGE_MAX_SIDE = 2000
 
 /** `high`: an extension tool picture at high detail, at most {@link TOOL_IMAGE_HIGH_DETAIL_MAX_SIDE} on the long side. */
 export type AttachmentImageDetail = EffectiveImageDetail | 'high'
@@ -184,6 +202,8 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
   readonly assets: AssetAccessRepository
   readonly assetService: AssetService
   readonly requestImageRoot: string
+  /** Image size by content digest. History projection asks for the same pictures on every step. */
+  private readonly dimensionCache = new Map<string, { readonly width?: number; readonly height?: number }>()
 
   constructor(
     context: Context,
@@ -208,18 +228,15 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
     }
   }
 
-  saveImage(): Promise<ImageAttachmentRef> {
-    return Promise.reject(new Error('NekroNxt images must enter through Asset Service before DSH projection.'))
-  }
-
-  async refForAsset(
-    asset: AssetRecord,
-    name?: string,
-    detail: 'low' | 'auto' | 'high' = 'auto',
-  ): Promise<ImageAttachmentRef> {
-    const mediaType = DshImageMediaTypeSchema.parse(asset.mediaType)
+  // Plain private members: Cordis hands out a Proxy of this service, which cannot reach `#` fields.
+  private async dimensions(asset: AssetRecord): Promise<{ readonly width?: number; readonly height?: number }> {
     if (!Number.isSafeInteger(asset.byteSize) || asset.byteSize <= 0) throw new Error('图片资源大小无效。')
-    if (asset.byteSize > this.imageLimits.maxImageBytes) throw new Error('图片超过 128 MB，无法读取。')
+    if (asset.byteSize > this.imageLimits.maxImageBytes) {
+      throw new Error(`图片超过 ${this.imageLimits.maxImageBytes / 1024 / 1024} MB，无法读取。`)
+    }
+    // sharp given a file path keeps the blob open on Windows after it finishes; a buffer leaves no handle behind.
+    const cached = this.dimensionCache.get(asset.contentDigest)
+    if (cached) return cached
     const file = await open(this.assetService.blobPath(asset), 'r')
     let data: Buffer
     try {
@@ -235,8 +252,25 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
     } finally {
       await file.close()
     }
-    // File-backed libvips metadata can keep a Windows blob locked after completion.
-    const metadata = await sharp(data).metadata()
+    const { width, height } = await sharp(data).metadata()
+    const dimensions = { width, height }
+    const oldest = this.dimensionCache.keys().next()
+    if (this.dimensionCache.size >= 4096 && !oldest.done) this.dimensionCache.delete(oldest.value)
+    this.dimensionCache.set(asset.contentDigest, dimensions)
+    return dimensions
+  }
+
+  saveImage(): Promise<ImageAttachmentRef> {
+    return Promise.reject(new Error('NekroNxt images must enter through Asset Service before DSH projection.'))
+  }
+
+  async refForAsset(
+    asset: AssetRecord,
+    name?: string,
+    detail: 'low' | 'auto' | 'high' = 'auto',
+  ): Promise<ImageAttachmentRef> {
+    const mediaType = DshImageMediaTypeSchema.parse(asset.mediaType)
+    const metadata = await this.dimensions(asset)
     if (!metadata.width || !metadata.height) throw new Error(`Asset image dimensions are unavailable: ${asset.id}`)
     return {
       attachmentId: nekroImageAttachmentId(asset.id, effectiveImageDetail(detail)),
@@ -275,11 +309,12 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
     signal?.throwIfAborted()
     const { ref, decoded } = requireNekroImageReference(input)
     const side =
-      decoded.detail === 'low' ? 512 : decoded.detail === 'high' ? TOOL_IMAGE_HIGH_DETAIL_MAX_SIDE : undefined
-    const effectivePolicy =
-      side === undefined
-        ? policy
-        : { ...policy, width: Math.min(policy.width, side), height: Math.min(policy.height, side) }
+      decoded.detail === 'low'
+        ? 512
+        : decoded.detail === 'high'
+          ? TOOL_IMAGE_HIGH_DETAIL_MAX_SIDE
+          : REQUEST_IMAGE_MAX_SIDE
+    const effectivePolicy = { ...policy, width: Math.min(policy.width, side), height: Math.min(policy.height, side) }
     const stored = await this.readImage(ref, signal)
     const version = await stillRequestImage(
       await readRequestImageFile(this.requestImageRoot, stored, effectivePolicy, signal),
@@ -579,11 +614,23 @@ export interface InSessionCompactionModel {
   readonly reasoningEffort?: string
 }
 
+const SettingsObjectSchema = z.record(z.string(), z.unknown())
+
 export class NekroNxtCompactionEngine extends BasicCompactionEngine {
+  constructor(...args: ConstructorParameters<typeof BasicCompactionEngine>) {
+    super(...args)
+    this.ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+      const decision = await next()
+      if (decision.kind === 'enter' && !signal.aborted) this.limitRequestImages(agent, decision.messages)
+      return decision
+    })
+  }
+
   private visualRestoreDepth = 0
   private modelChoice: ((agent: Agent) => InSessionCompactionModel | undefined) | undefined
   private thresholdChoice: ((agent: Agent, contextWindow: number) => number | undefined) | undefined
   private compactedListener: ((agent: Agent) => void) | undefined
+  private requestImageChoice: ((agent: Agent) => RequestImageLimits) | undefined
   private readonly stall = new CompactionStall()
   /** Per conversation, the price of one image and how many were in view just before the latest compaction. */
   private readonly imagesBeforeCompaction = new WeakMap<
@@ -690,6 +737,33 @@ export class NekroNxtCompactionEngine extends BasicCompactionEngine {
   /** Called once a compaction of a conversation has committed. */
   setCompactedListener(listener: (agent: Agent) => void): void {
     this.compactedListener = listener
+  }
+
+  /** The image count and byte limits a conversation's requests are held to; without a choice there are none. */
+  setRequestImageLimits(choose: (agent: Agent) => RequestImageLimits): void {
+    this.requestImageChoice = choose
+  }
+
+  requestImageLimitsFor(agent: Agent): RequestImageLimits {
+    return this.requestImageChoice?.(agent) ?? {}
+  }
+
+  /**
+   * Checked before every step, apart from token pressure: the limits are about how much each request sends, not
+   * about the context window. Runs once the rest of the step's preparation, compaction included, is done, so the
+   * conversation is rewritten once, and counts the images of the messages the step is about to add.
+   */
+  private limitRequestImages(agent: Agent, adding: readonly UserMessage[]): void {
+    try {
+      trimRequestImages({
+        session: agent.session,
+        limits: this.requestImageLimitsFor(agent),
+        incoming: incomingImages(adding),
+        log: (message) => this.ctx.logger.info(message),
+      })
+    } catch (error) {
+      this.ctx.logger.warn(`limiting request images failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   /** Which model an agent's in-session compaction uses; without one the conversation's own model is used. */
@@ -856,6 +930,37 @@ export class SessionImageContext {
     this.#assets = assets
     this.#members = members
   }
+  /**
+   * How `provider` sends the images already in a conversation, judged from its kind of route and from what the
+   * latest image-carrying request of each of `sessions` actually did.
+   */
+  requestImageTransport(provider: string, sessions: readonly Agent['session'][]): RequestImageTransport {
+    try {
+      const entry = this.#context.llm.listConfigurableProviders().find((candidate) => candidate.provider === provider)
+      if (entry === undefined) return 'unknown'
+      let baseURL: string | undefined
+      if (entry.settingsNs === 'llm-deepseek') {
+        const field = (value: unknown, key: string): unknown => {
+          const object = SettingsObjectSchema.safeParse(value)
+          return object.success ? object.data[key] : undefined
+        }
+        let profile: unknown = this.#context.settings
+          .describe({ redactSecrets: true })
+          .find((descriptor) => descriptor.ns === entry.settingsNs)?.value
+        for (const segment of entry.settingsPath) profile = field(profile, segment)
+        const configured = field(profile, 'baseURL')
+        baseURL = typeof configured === 'string' ? configured : process.env['DEEPSEEK_BASE_URL']
+      }
+      return requestImageTransport({
+        settingsNs: entry.settingsNs,
+        baseURL,
+        observed: sessions.map((session) => observedRequestImages(sessionEvents(session))),
+      })
+    } catch {
+      return 'unknown'
+    }
+  }
+
   async getAgentImageDiagnostics(revision: AgentRevisionRecord): Promise<AgentImageDiagnostics> {
     const blockers: string[] = []
     let route: AgentImageDiagnostics['route']
@@ -951,6 +1056,10 @@ export class SessionImageContext {
             },
           }),
       blockers,
+      requestImages: this.requestImageTransport(
+        revision.model.provider,
+        sessions.map((agent) => agent.session),
+      ),
     }
   }
 
@@ -990,7 +1099,24 @@ export class SessionImageContext {
     }
     const skippedAssetIds: string[] = []
     try {
-      const policy = revision.imagePolicy.history.restoreAfterCompaction
+      const restorePolicy = revision.imagePolicy.history.restoreAfterCompaction
+      const compactionEngine = this.#context.compaction
+      const maxRequestImages =
+        compactionEngine instanceof NekroNxtCompactionEngine
+          ? compactionEngine.requestImageLimitsFor(agent).maxImages
+          : revision.imagePolicy.history.maxRequestImages
+      // Restored images join the ones compaction kept; together they stay a trimming step under the request limit,
+      // so the next step does not omit them again.
+      const policy = {
+        recentMessages: restorePolicy.recentMessages,
+        maxImages:
+          maxRequestImages === undefined
+            ? restorePolicy.maxImages
+            : Math.max(
+                0,
+                restoredImageCap(restorePolicy.maxImages, maxRequestImages) - visibleImageCount(agent.session),
+              ),
+      }
       if (policy.maxImages === 0) return
       const entries = [...this.#history.listEpisodeHistory(episodeId, { limit: policy.recentMessages })].reverse()
       const byDigest = new Map<

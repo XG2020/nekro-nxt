@@ -342,6 +342,8 @@ export const ImageUnderstandingPolicyApiSchema = z
             maxImages: z.number().int().min(0).max(50),
           })
           .strict(),
+        /** The most images one model request carries; absent means no limit. Optional for older hosts. */
+        maxRequestImages: z.number().int().min(4).max(100).optional(),
       })
       .strict(),
     textModel: z.discriminatedUnion('mode', [
@@ -2041,6 +2043,12 @@ export const HostSnapshotSchema = z
             })
             .strict()
             .optional(),
+          /**
+           * How this model's route sends the images already in a conversation, from its kind of route: `uploaded`
+           * reuses uploaded files, `resent` sends every image again with each request, `unknown` when that cannot be
+           * told in advance. Read-only; absent from older hosts.
+           */
+          requestImages: z.enum(['uploaded', 'resent', 'unknown']).optional(),
         })
         .strict(),
     ),
@@ -2138,6 +2146,12 @@ export const HostSnapshotSchema = z
                 .strict()
                 .optional(),
               blockers: z.array(z.string()),
+              /**
+               * How the main model's route sends images already in the conversation: `uploaded` reuses uploaded files,
+               * `resent` sends every image in full with each request (also when a recent request fell back to that),
+               * `unknown` when the route cannot be told in advance. Absent from older hosts.
+               */
+              requestImages: z.enum(['uploaded', 'resent', 'unknown']).optional(),
             })
             .strict(),
           currentRevisionId: AgentRevisionIdSchema,
@@ -5099,7 +5113,13 @@ export const HostApiContracts = {
     timeoutMs: 60_000,
     method: 'GET',
     path: '/api/community/sync',
-    params: z.object({ refresh: z.enum(['1']).optional() }).strict(),
+    /**
+     * `refresh=1` always asks the community; `maxAge` (seconds) reuses the last check while it is younger than that.
+     * With neither, the last check is reused whatever its age, and the community is asked only when there is none.
+     */
+    params: z
+      .object({ refresh: z.enum(['1']).optional(), maxAge: z.coerce.number().int().nonnegative().optional() })
+      .strict(),
     request: NoRequestBodySchema,
     response: CommunitySyncSchema,
     error: HostApiErrorSchema,

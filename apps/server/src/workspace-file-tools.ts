@@ -302,6 +302,10 @@ export const zipEntry = async (scope: FileToolScope, from: string, to: string) =
   await mkdir(path.dirname(target), { recursive: true })
   const output = createWriteStream(target, { flags: 'wx' })
   const zip = new Zip()
+  let ownsOutput = false
+  output.once('open', () => {
+    ownsOutput = true
+  })
   let outputError: Error | undefined
   output.once('error', (error) => {
     outputError = error
@@ -329,7 +333,7 @@ export const zipEntry = async (scope: FileToolScope, from: string, to: string) =
   } catch (error) {
     output.destroy()
     await closed
-    await rm(target, { force: true })
+    if (ownsOutput) await rm(target, { force: true })
     throw error
   }
   return { from: shown(source.root, source.entry), to: shown(source.root, target), files: files.length, skipped }

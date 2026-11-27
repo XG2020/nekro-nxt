@@ -571,12 +571,15 @@ export interface NxtMemberSummary {
   readonly displayName?: string
   /** SDK 16, with `members.identities`: stable across channels of the same connection. */
   readonly identityId?: string
-  /** SDK 16, with `members.identities`: the Adapter-reported account id; not a global identity. */
-  readonly platformUserId?: string
   /** The channel's own account, i.e. the agent itself. */
   readonly self?: true
   /** The account of another agent on this host that answers the same platform channel. */
   readonly localAgent?: { readonly name?: string }
+  /**
+   * The Adapter-reported account id for this connection. Available with `members.platformUserId` (SDK 17)
+   * or the broader `members.identities` permission (SDK 16).
+   */
+  readonly platformUserId?: string
 }
 
 export interface NxtCallContext {
@@ -832,8 +835,9 @@ export interface NxtHostService {
   }
   readonly secrets: {
     /**
-     * Reads a `meta.role: 'secret'` config field; `undefined` until the user sets it, and for a named credential that
-     * is limited to network requests or not open to this agent.
+     * Reads a `meta.role: 'secret'` config field; `undefined` until the user sets it. When the field is bound to a
+     * named credential that is limited to network requests or not open to this agent, it rejects with an error that
+     * names the credential and says what to change.
      */
     get(key: string): Promise<string | undefined>
     /**
@@ -897,7 +901,7 @@ export interface NxtHostService {
     current(): Promise<NxtCallContext>
   }
   readonly members: {
-    /** Current-channel member; account identities require SDK 16 and `permissions.agent.members.identities`. */
+    /** Current-channel member with the account fields granted to this extension. */
     describe(memberId: string): Promise<NxtMemberSummary | undefined>
   }
   readonly history: {
@@ -1740,11 +1744,11 @@ const HOST_SERVICES_BY_TOPIC = {
   ],
   config: [
     'ctx.nxt.secrets.placeholder(key) / nxt.secrets.placeholder(key)：API Key、token 这类凭据优先用它。key 是配置里凭据字段的字段名（例如 apiKey），不是凭据的名称。返回一个占位字符串，放进 http.fetch 的 URL、请求头或字符串 body，宿主发出请求时才填入真实的值，并且只发往凭据允许的域名，重定向也会再检查；代码拿不到值。凭据没设置或不对当前智能体开放时 fetch 会报错，工具要接住错误并返回 { ok: false, message }。需要 requires.sdk 至少为 12，动态创造会自动声明。',
-    "ctx.nxt.secrets.get(key) / nxt.secrets.get(key)：读取 config.host 或 config.agent 中 meta.role: 'secret' 的字段（两层字段名不能重复，按声明它的那一层取值）；用户未填写时返回 undefined。只有代码确实要拿到原文时才用它（例如签名算法），绑定「仅用于网络请求」的凭据时它返回 undefined。凭据字段不能有默认值。harness.config() 和 ctx.config() 里凭据字段的值就是它的占位符，可以直接放进 http.fetch，例如 'Bearer ' + ctx.config().apiKey；字段没填时也是占位符，发请求时才报错。所有智能体共用的 API Key 放 config.host，只需填一次。",
+    "ctx.nxt.secrets.get(key) / nxt.secrets.get(key)：读取 config.host 或 config.agent 中 meta.role: 'secret' 的字段（两层字段名不能重复，按声明它的那一层取值）；用户未填写时返回 undefined。只有代码确实要拿到原文时才用它（例如签名算法），字段绑定的凭据「仅用于网络请求」或不对当前智能体开放时它会报错，报错写明凭据名称和改法，把这句话原样返回给智能体，不要当成没填。凭据字段不能有默认值。harness.config() 和 ctx.config() 里凭据字段的值就是它的占位符，可以直接放进 http.fetch，例如 'Bearer ' + ctx.config().apiKey；字段没填时也是占位符，发请求时才报错。所有智能体共用的 API Key 放 config.host，只需填一次。",
   ],
   host: [
     "factory 顶层的 nxt（本机层）：nxt.http.fetch、nxt.secrets.get、nxt.storage.get/set/delete/list（本机分区，与智能体挂载里 scope: 'shared' 是同一份数据）、nxt.render、nxt.parse、nxt.assets.list/get/release（扩展资源库）与 read/stat、nxt.image.info、nxt.files、nxt.media、nxt.commands、nxt.speech、nxt.index、nxt.models；需要 permissions.host：{ network?, storage?: { quotaBytes? }, assets?: { library?, read? }, files?, media?, commands?, speech?, index?, models? }。在 RPC 处理函数里使用；动态试运行中要等扩展挂载后才可用，不要在 factory 顶层直接调用。",
-    "ctx.nxt.http.fetch(url, { method, headers, body | bodyBase64, timeoutMs }) → { status, headers, contentType, text | base64 }；需要 network：{ mode: 'domains', domains: ['api.example.com', '*.cdn.example.com'] }、{ mode: 'config', fields: ['baseUrl'] }（地址取自用户配置）或 { mode: 'unrestricted', purpose }（启用时用户需确认风险）。整个响应读进内存，最多 32 MiB，适合接口、网页和图片；视频、音频、压缩包这类大文件用 files.fromUrl 下载，超出时报错也会这样提示。100 秒收不到任何数据就算超时；画图、语音合成这类慢接口传 timeoutMs 放宽，1000 到 600000 毫秒（最多 10 分钟）。数据一直在传就不会超时，大文件下载不用为总时长调大它。",
+    "ctx.nxt.http.fetch(url, { method, headers, body | bodyBase64, timeoutMs }) → { status, headers, contentType, text | base64 }；需要 network：{ mode: 'domains', domains: ['api.example.com', '*.cdn.example.com'] }、{ mode: 'config', fields: ['baseUrl'] }（地址取自用户配置）或 { mode: 'unrestricted', purpose }（启用时用户需确认风险）。本机和局域网地址默认拦截，只有 fields 所列配置字段里用户填写的地址能访问；unrestricted 也可以加 fields，用于既要下载任意网址、又要连用户自建服务的扩展。整个响应读进内存，最多 32 MiB，适合接口、网页和图片；视频、音频、压缩包这类大文件用 files.fromUrl 下载，超出时报错也会这样提示。100 秒收不到任何数据就算超时；画图、语音合成这类慢接口传 timeoutMs 放宽，1000 到 600000 毫秒（最多 10 分钟）。数据一直在传就不会超时，大文件下载不用为总时长调大它。",
     'ctx.nxt.storage.get/set/delete/list：JSON 键值存储；需要 storage: { scopes }，scope 为 agent（默认）、channel、member（必须传 memberId）或 shared（跨智能体共享，也是页面 RPC 用的本机分区）。单值不超过 256 KiB，默认配额 8 MiB。动态试运行写入的数据单独存放，保存后不会带过去；正式扩展要用的初始数据，保存后再写入。',
     'logger 与 ctx.logger 提供 debug/info/warn/error(message, details?)，来源由宿主绑定；需要 requires.sdk 至少为 9，动态创造会自动声明。记录状态、数量和错误即可，不记录凭据、聊天正文或模型请求。Debug 在用户开启临时调试时保存。',
   ],
@@ -1762,7 +1766,7 @@ const HOST_SERVICES_BY_TOPIC = {
   ],
   context: [
     'ctx.nxt.context.current() → { agent, channel, latestInbound?: { sender, text }, trigger?: { kind, sender?, message?, administrator } }：当前智能体、频道、最近一条入站消息和本轮触发者。trigger.kind 是 message 或 wait-ended，message 含 logicalMessageId、text、receivedAt；工具期间的新消息不会替换它，智能体自己醒来或来源无法确认时缺省。涉及发起人的操作读取 trigger.sender，缺少时不要猜测；trigger.administrator 表示发起者是 NekroNXT 管理员。工具参数中的 memberId 是模型填写的，不能作为发起者身份。latestInbound 可能来自另一位成员。channel.selfMemberId 是智能体自己在本频道的机器人账号（内置频道没有）；成员摘要中 self: true 表示自己，localAgent 表示本机其他智能体的账号。',
-    'ctx.nxt.members.describe(memberId) → { memberId, displayName?, self?, localAgent?, identityId?, platformUserId? } | undefined：读取当前频道成员摘要；基础摘要不需要权限。保存扩展，声明并获准 members: { identities: true } 后，上下文、成员查询、历史消息和入站钩子的 sender 才包含 identityId、platformUserId；试运行和拿不到真实账号时缺省。需要 requires: { sdk: 16 }。',
+    'ctx.nxt.members.describe(memberId) → { memberId, displayName?, self?, localAgent?, identityId?, platformUserId? } | undefined：读取当前频道成员摘要。基础摘要无需权限。需要平台账号时声明 permissions.agent.members: { platformUserId: true }（SDK 17）。扩展启用并获准后，上下文、成员查询、历史消息和入站钩子会提供可用的 platformUserId。动态试运行使用基础成员摘要。已有扩展声明 members: { identities: true }（SDK 16）时，还可读取同一连接内稳定的 identityId。',
     'ctx.nxt.history.list({ limit, before }) / search(query)：读取当前频道聊天记录；需要 history: { read: true }。',
     "ctx.nxt.index / nxt.index：宿主维护的检索索引。在 index: { collections: [{ name, fields: [{ name, weight }], filters }] } 中声明集合（最多 4 个文本字段、4 个过滤字段；两层都声明时定义必须一致）。upsert(collection, id, { fields, filters }) / delete(collection, id) / count(collection) / query(collection, text, { limit, filter: [[{ field, value }]] }) → { hits: [{ id, score }], mode, degraded? }；filter 的每组都要满足，组内满足一个即可。宿主按关键词检索，管理员在「设置 → 附加功能」安装语义检索后自动加入语义检索（mode: 'hybrid'），扩展不需要处理向量。",
     "ctx.nxt.llm.complete({ system, messages: [{ role: 'user', text }], maxOutputTokens }) → { text }：用智能体当前的模型完成一次辅助任务（分析、分类、改写），计入智能体用量；需要 llm: { maxCallsPerTurn, maxOutputTokens }。不能流式输出，也不能调用工具。",

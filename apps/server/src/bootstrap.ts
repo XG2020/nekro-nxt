@@ -783,7 +783,7 @@ export class NekroRuntime {
             const extension = ExtensionIdSchema.safeParse(use.extensionId)
             options.logs?.write({
               level: 'warn',
-              message: usable.denied,
+              message: usable.message,
               source: extension.success
                 ? {
                     kind: 'extension',
@@ -797,7 +797,7 @@ export class NekroRuntime {
                 ...(extension.success ? { extensionId: extension.data } : {}),
               },
             })
-            return undefined
+            return { denied: usable.denied, name: usable.name }
           }
           library.recordUse({
             credentialId: use.id,
@@ -1523,9 +1523,9 @@ export class NekroRuntime {
         ],
         describe: (handler) => extensionHost.describeRevision(handler.revision),
         nxtFor: (handler, channelId) => attachmentNxt(handler, ChannelIdSchema.parse(channelId)),
-        message: (event, defaultTriggered, identities) => {
+        message: (event, defaultTriggered, detail) => {
           const channel = repository.getChannel(event.channelId)
-          const sender = projectNxtMember(nxtFacts, event.channelId, event.senderMemberId, identities)
+          const sender = projectNxtMember(nxtFacts, event.channelId, event.senderMemberId, detail)
           return {
             logicalMessageId: event.logicalMessageId,
             channel: {

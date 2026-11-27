@@ -29,7 +29,9 @@ import type {
 import { ExtensionStorageQuotaError } from '@nekro-nxt/storage-sqlite'
 import {
   bindingSecretReference,
-  memberIdentitiesAllowed,
+  NxtCapabilityError,
+  memberDetailForBinding,
+  type NxtMemberDetail,
   type NxtRequestSecret,
   type NxtServiceBackends,
   type NxtServiceBinding,
@@ -56,10 +58,39 @@ export interface NamedCredentialUse {
   readonly consumerKind: 'extension' | 'mcp'
 }
 
-/** Named credentials as extensions may use them; denied uses resolve to `undefined`. */
+/**
+ * Named credentials as extensions may use them. A credential that is gone resolves to `undefined`; one that is set but
+ * not cleared for this use says why (see `CredentialDenial`).
+ */
 export type NamedCredentialResolver = (
   use: NamedCredentialUse,
-) => { readonly value: string; readonly usage: CredentialUsage; readonly domains: readonly string[] } | undefined
+) =>
+  | { readonly value: string; readonly usage: CredentialUsage; readonly domains: readonly string[] }
+  | { readonly denied: 'scope' | 'request-only'; readonly name: string }
+  | undefined
+
+/** What code bound this way hears when a bound credential is set but not cleared for it, and what to do instead. */
+export const deniedCredentialMessage = (
+  binding: Pick<NxtServiceBinding, 'mode'>,
+  key: string,
+  denial: { readonly denied: 'scope' | 'request-only'; readonly name: string },
+  host: boolean,
+): string => {
+  const trial = binding.mode === 'dynamic' || binding.mode === 'verification'
+  if (denial.denied === 'request-only') {
+    const reason = `凭据「${denial.name}」只用于网络请求，扩展代码读不到它的值。`
+    return trial
+      ? `${reason}用 secrets.placeholder('${key}') 把它放进 http.fetch 的请求，或在 testConfig 里给 ${key} 换一个允许程序读取的凭据。`
+      : `${reason}请在扩展配置里给 ${key} 换一个允许程序读取的凭据，或请扩展作者改用 secrets.placeholder 占位符。`
+  }
+  if (host) {
+    return `凭据「${denial.name}」只对部分智能体开放，扩展的本机层读不到它。请在「设置 → 凭据」里把它的可用智能体改为全部智能体，或在扩展的本机配置里给 ${key} 换一个对全部智能体开放的凭据。`
+  }
+  const reason = `凭据「${denial.name}」不对这个智能体开放。`
+  return trial
+    ? `${reason}在 testConfig 里给 ${key} 换一个对它开放的凭据，或请管理员在「设置 → 凭据」里开放它。`
+    : `${reason}请在「设置 → 凭据」里把它开放给这个智能体，或在扩展配置里给 ${key} 换一个对它开放的凭据。`
+}
 
 export interface NxtProductFacts {
   readonly history: ChannelHistoryRepository &
@@ -85,40 +116,28 @@ export const projectNxtMember = (
   facts: NxtProductFacts,
   channelId: string,
   memberId: string | undefined,
-  identities = false,
+  detail: NxtMemberDetail = {},
 ): NxtMemberSummary | undefined => {
   const parsed = ChannelMemberIdSchema.safeParse(memberId)
   if (!parsed.success) return undefined
   const record = facts.history.getChannelMember(parsed.data)
   if (record?.channelId !== channelId) return undefined
   const relation = facts.members?.describe(parsed.data)
-  const channel = facts.history.getChannel(record.channelId)
-  const identity = identities ? facts.history.getPlatformIdentity(record.platformIdentityId) : undefined
+  const identity =
+    detail.identities || detail.platformUserId
+      ? facts.history.getPlatformIdentity(record.platformIdentityId)
+      : undefined
   const knownIdentity =
-    identity?.connectionId === channel?.connectionId && identity?.platformUserId !== SELF_PLACEHOLDER_PLATFORM_USER_ID
+    identity !== undefined &&
+    identity.platformUserId !== SELF_PLACEHOLDER_PLATFORM_USER_ID &&
+    identity.connectionId === facts.history.getChannel(record.channelId)?.connectionId
       ? identity
       : undefined
   return {
     memberId: record.id,
     ...(record.displayName === undefined ? {} : { displayName: record.displayName }),
-    ...(knownIdentity === undefined
-      ? {}
-      : { identityId: knownIdentity.id, platformUserId: knownIdentity.platformUserId }),
-    ...(relation?.kind === 'self' ? { self: true as const } : {}),
-    ...(relation?.kind === 'local-agent'
-      ? { localAgent: relation.agentName === undefined ? {} : { name: relation.agentName } }
-      : {}),
-  }
-}
-
-const member = (facts: NxtProductFacts, memberId: string | undefined): NxtMemberSummary | undefined => {
-  if (memberId === undefined) return undefined
-  const parsed = ChannelMemberIdSchema.safeParse(memberId)
-  const displayName = parsed.success ? facts.history.getChannelMember(parsed.data)?.displayName : undefined
-  const relation = parsed.success ? facts.members?.describe(parsed.data) : undefined
-  return {
-    memberId,
-    ...(displayName === undefined ? {} : { displayName }),
+    ...(knownIdentity === undefined ? {} : { platformUserId: knownIdentity.platformUserId }),
+    ...(detail.identities && knownIdentity !== undefined ? { identityId: knownIdentity.id } : {}),
     ...(relation?.kind === 'self' ? { self: true as const } : {}),
     ...(relation?.kind === 'local-agent'
       ? { localAgent: relation.agentName === undefined ? {} : { name: relation.agentName } }
@@ -134,12 +153,12 @@ const callTrigger = (
   facts: NxtProductFacts,
   found: TurnTrigger | undefined,
   channelId: string,
-  identities: boolean,
+  detail: NxtMemberDetail,
 ): NxtTurnTrigger | undefined => {
   const event = found?.event
   if (found === undefined || event?.channelId !== channelId) return undefined
   if (event.kind === 'control' && event.facts?.['responseWait'] === undefined) return undefined
-  const sender = projectNxtMember(facts, channelId, found.senderMemberId, identities)
+  const sender = projectNxtMember(facts, channelId, found.senderMemberId, detail)
   return {
     kind: event.kind === 'control' ? 'wait-ended' : 'message',
     ...(sender === undefined ? {} : { sender }),
@@ -164,7 +183,7 @@ export const messagePartsText = (facts: NxtProductFacts, parts: readonly Message
         case 'text':
           return part.text
         case 'mention':
-          return `@${member(facts, part.memberId)?.displayName ?? part.memberId}`
+          return `@${facts.history.getChannelMember(part.memberId)?.displayName ?? part.memberId}`
         case 'image':
           return `[${part.sticker ? '表情包' : '图片'}${part.alt === undefined ? '' : `：${part.alt}`}]`
         case 'file':
@@ -198,10 +217,10 @@ const historyMessage = (
   facts: NxtProductFacts,
   channelId: string,
   entry: ChannelHistoryEntry,
-  identities = false,
+  detail: NxtMemberDetail = {},
 ): NxtHistoryMessage => {
   const sender =
-    entry.source === 'channel-event' ? projectNxtMember(facts, channelId, entry.senderMemberId, identities) : undefined
+    entry.source === 'channel-event' ? projectNxtMember(facts, channelId, entry.senderMemberId, detail) : undefined
   return {
     logicalMessageId: entry.logicalMessageId,
     direction: entry.source === 'channel-event' ? 'inbound' : 'outbound',
@@ -221,7 +240,8 @@ const isConversationEntry = (entry: ChannelHistoryEntry): boolean =>
  * Resolves one secret field of a binding (智能体扩展配置与凭据 C5). The field must be declared `meta.role: 'secret'`
  * in the layer it is read from. A store reference (`credential:local:`) is the field's own value; a named credential
  * (`credential:named:`) resolves only for an agent in its scope, and `program` reads need a credential that allows
- * program use. Anything else is treated as unset. `targetHost` is recorded with a request use.
+ * program use; a bound one that is not cleared throws with the reason and what to change. An empty field, or anything
+ * else, is unset. `targetHost` is recorded with a request use.
  */
 export const resolveExtensionSecret = async (
   facts: Pick<NxtProductFacts, 'resolveCredential' | 'namedCredential'>,
@@ -237,10 +257,11 @@ export const resolveExtensionSecret = async (
   if (id === undefined || facts.namedCredential === undefined) return undefined
   const agent = AgentIdSchema.safeParse(binding.agentId)
   const channel = ChannelIdSchema.safeParse(binding.channelId)
+  // The host instance of an installed extension serves every agent; its dynamic stand-in acts for the author.
+  const agentId = binding.mode === 'host' && binding.agentId === '' ? undefined : agent.success ? agent.data : undefined
   const resolved = facts.namedCredential({
     id,
-    // The host instance of an installed extension serves every agent; its dynamic stand-in acts for the author.
-    agentId: binding.mode === 'host' && binding.agentId === '' ? undefined : agent.success ? agent.data : undefined,
+    agentId,
     purpose,
     extensionId: binding.ownerKey,
     channelId: channel.success ? channel.data : undefined,
@@ -248,6 +269,10 @@ export const resolveExtensionSecret = async (
     consumerKind: 'extension',
   })
   if (resolved === undefined) return undefined
+  if ('denied' in resolved)
+    throw new NxtCapabilityError(
+      deniedCredentialMessage(binding, key, resolved, binding.mode === 'host' && agentId === undefined),
+    )
   // Program-use credentials without domains go wherever the extension's own network policy reaches.
   return resolved.usage === 'program' && resolved.domains.length === 0
     ? { value: resolved.value }
@@ -290,12 +315,7 @@ export const createNxtProductBackends = (
     },
   },
   members: {
-    describe: (channelId, memberId, identities) => {
-      const parsed = ChannelMemberIdSchema.safeParse(memberId)
-      if (!parsed.success || facts.history.getChannelMember(parsed.data)?.channelId !== channelId)
-        return Promise.resolve(undefined)
-      return Promise.resolve(projectNxtMember(facts, channelId, parsed.data, identities))
-    },
+    describe: (channelId, memberId, detail) => Promise.resolve(projectNxtMember(facts, channelId, memberId, detail)),
   },
   secret: async (binding: NxtServiceBinding, key: string) =>
     (await resolveExtensionSecret(facts, binding, key, 'program'))?.value,
@@ -315,7 +335,7 @@ export const createNxtProductBackends = (
       targetHost: use.targetHost,
       consumerKind: 'mcp',
     })
-    if (resolved === undefined) return Promise.resolve(undefined)
+    if (resolved === undefined || 'denied' in resolved) return Promise.resolve(undefined)
     return Promise.resolve(
       resolved.usage === 'program' && resolved.domains.length === 0
         ? { value: resolved.value }
@@ -331,12 +351,10 @@ export const createNxtProductBackends = (
       .listChannelHistory(channelId, { limit: 20 })
       .find((entry) => entry.source === 'channel-event' && isConversationEntry(entry))
     const connectionName = facts.getConnectionName(channel.connectionId)
-    const identities = memberIdentitiesAllowed(binding)
+    const detail = memberDetailForBinding(binding)
     const sender =
-      latest?.source === 'channel-event'
-        ? projectNxtMember(facts, channelId, latest.senderMemberId, identities)
-        : undefined
-    const trigger = callTrigger(facts, facts.turnTrigger?.(binding), channelId, identities)
+      latest?.source === 'channel-event' ? projectNxtMember(facts, channelId, latest.senderMemberId, detail) : undefined
+    const trigger = callTrigger(facts, facts.turnTrigger?.(binding), channelId, detail)
     return Promise.resolve({
       agent: { id: binding.agentId, name: facts.getAgentName(binding.agentId) },
       channel: {
@@ -369,19 +387,19 @@ export const createNxtProductBackends = (
       })
       const messages = entries
         .filter(isConversationEntry)
-        .map((entry) => historyMessage(facts, channelId, entry, options.identities))
+        .map((entry) => historyMessage(facts, channelId, entry, options))
       const last = entries.at(-1)
       return Promise.resolve({
         messages,
         ...(last === undefined || entries.length < options.limit ? {} : { next: encodeCursor(last) }),
       })
     },
-    search(channelId, query, limit, identities) {
+    search(channelId, query, limit, detail) {
       const hits = facts.history
         .searchChannelHistory(ChannelIdSchema.parse(channelId), query, { limit })
         .map((hit) => hit.entry)
         .filter(isConversationEntry)
-        .map((entry) => historyMessage(facts, channelId, entry, identities))
+        .map((entry) => historyMessage(facts, channelId, entry, detail))
       return Promise.resolve(hits)
     },
   },

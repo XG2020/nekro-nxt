@@ -144,18 +144,25 @@ describe('browser sign-in through the management edge', () => {
       '/\t/outside.test',
       '/\n/outside.test',
       '//outside.test',
+      '/channels/..//outside.test',
+      '/a/%2e%2e//outside.test',
       '/channels/../login',
     ]) {
       const route = `/login?next=${encodeURIComponent(next)}`
       const anonymous = await send('https', edge.port, route)
+      expect(anonymous.status).toBe(200)
       expect(anonymous.text).toContain('"next":"/"')
       const authenticated = await send('https', edge.port, route, { headers: { cookie: signedIn } })
       expect(authenticated.status).toBe(302)
       expect(authenticated.headers['location']).toBe('/')
     }
     const valid = '/channels?view=recent#top'
-    const page = await send('https', edge.port, `/login?next=${encodeURIComponent(valid)}`)
+    const route = `/login?next=${encodeURIComponent(valid)}`
+    const page = await send('https', edge.port, route)
     expect(page.text).toContain(`"next":${JSON.stringify(valid)}`)
+    const authenticated = await send('https', edge.port, route, { headers: { cookie: signedIn } })
+    expect(authenticated.status).toBe(302)
+    expect(authenticated.headers['location']).toBe(valid)
   })
 
   it('closes idle connections before they select HTTP or TLS', async () => {
