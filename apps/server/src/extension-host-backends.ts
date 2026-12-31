@@ -348,7 +348,7 @@ export const createNxtProductBackends = (
     const channel = facts.history.getChannel(channelId)
     if (!channel) throw new Error(`频道已不存在：${binding.channelId}`)
     const latest = facts.history
-      .listChannelHistory(channelId, { limit: 20 })
+      .listChannelHistory(channelId, { limit: 20, viewer: 'extension' })
       .find((entry) => entry.source === 'channel-event' && isConversationEntry(entry))
     const connectionName = facts.getConnectionName(channel.connectionId)
     const detail = memberDetailForBinding(binding)
@@ -382,6 +382,7 @@ export const createNxtProductBackends = (
   history: {
     list(channelId, options) {
       const entries = facts.history.listChannelHistory(ChannelIdSchema.parse(channelId), {
+        viewer: 'extension',
         limit: options.limit,
         ...(options.before === undefined ? {} : { before: decodeCursor(options.before) }),
       })
@@ -396,7 +397,7 @@ export const createNxtProductBackends = (
     },
     search(channelId, query, limit, detail) {
       const hits = facts.history
-        .searchChannelHistory(ChannelIdSchema.parse(channelId), query, { limit })
+        .searchChannelHistory(ChannelIdSchema.parse(channelId), query, { limit, viewer: 'extension' })
         .map((hit) => hit.entry)
         .filter(isConversationEntry)
         .map((entry) => historyMessage(facts, channelId, entry, detail))

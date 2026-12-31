@@ -131,6 +131,8 @@ declare const styles: {
   readonly scheduledNoticeText: string
   readonly scheduledNoticeTitle: string
   readonly send: string
+  readonly sendModeHint: string
+  readonly sendModeOption: string
   readonly sender: string
   readonly sortDone: string
   readonly sortHandle: string
