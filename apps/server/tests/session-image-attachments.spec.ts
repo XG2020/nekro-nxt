@@ -3,7 +3,13 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { AttachmentId, ImageVariantId, type RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
+import {
+  AttachmentId,
+  ImageVariantId,
+  requestImageDimensions,
+  type RequestImageAttachment,
+} from '@deepseek-ai/dsh-attachment'
+import { requestImageVariantId } from '@deepseek-ai/dsh-attachment-local'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import {
   DEFAULT_FILE_EXPIRY_SECONDS,
@@ -163,6 +169,49 @@ describe('NekroAssetAttachmentStore', () => {
     }
   })
 
+  it('bounds the encoded pixels of tall historical images even when the saved dimensions are stale', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'nxt-image-history-'))
+    roots.push(root)
+    const database = await openMigratedCoreDatabase(':memory:')
+    try {
+      const repository = new SqliteCoreRepository(database)
+      const assetService = new AssetService(repository, path.join(root, 'assets'))
+      const bytes = await sharp({ create: { width: 1077, height: 11982, channels: 3, background: '#4a7' } })
+        .png({ compressionLevel: 1 })
+        .toBuffer()
+      const { asset } = await assetService.prepare({ bytes, declaredMediaType: 'image/png' })
+      const store = new NekroAssetAttachmentStore(new Context(), {
+        assets: repository,
+        assetService,
+        requestImageRoot: path.join(root, 'request-images'),
+      })
+      // Old history can reference an asset directly, without going through refForAsset on this host.
+      const legacy = { attachmentId: AttachmentId(asset.id), mediaType: 'image/png' as const, bytes: bytes.byteLength }
+      for (const [width, height] of [
+        [90, 1000],
+        [11982, 1077],
+        [40, 1000],
+        [1077, 11982],
+      ] as const) {
+        const ref = Object.freeze({ ...legacy, width, height })
+        // pi-ai budgets total pixels. With accurate dimensions the target is still 614 x 6831.
+        const target = { ...requestImageDimensions(width, height, 2048 * 2048), maxBytes: 1024 * 1024 }
+        const first = await store.readImageRequest(ref, target)
+        const encoded = await sharp(first.data).metadata()
+        expect([first.width, first.height]).toEqual([encoded.width, encoded.height])
+        expect(first.width).toBeLessThanOrEqual(Math.min(target.width, 2000))
+        expect(first.height).toBeLessThanOrEqual(Math.min(target.height, 2000))
+        expect(first.attachment).toMatchObject({ attachmentId: asset.contentDigest, width: 1077, height: 11982 })
+        if (width === 1077) expect([first.width, first.height]).toEqual([180, 2000])
+        if (width === 90) expect(first.variantId).not.toBe(requestImageVariantId(ref, target))
+        const repeated = await store.readImageRequest(ref, target)
+        expect(repeated.variantId).toBe(first.variantId)
+      }
+    } finally {
+      database.close()
+    }
+  })
+
   it('hands provider adapters the content digest so their upload index keeps the record', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'nxt-image-store-'))
     roots.push(root)
@@ -315,10 +364,81 @@ describe('NekroAssetAttachmentStore', () => {
         requestImageRoot: path.join(root, 'request-images'),
       })
       const first = await store.refForAsset(asset)
+      const apng = await store.refForAsset({ ...asset, mediaType: 'image/apng' })
+      expect(apng.mediaType).toBe('image/png')
+      expect(await store.projectImage({ ...asset, mediaType: 'image/bmp' })).toMatchObject({
+        type: 'text',
+        text: `[图片 ${asset.id}，暂时无法读取]`,
+      })
       await rm(assetService.blobPath(asset))
+      expect(await store.projectImage(asset)).toMatchObject({
+        type: 'text',
+        text: `[图片 ${asset.id}，文件已丢失]`,
+      })
       await expect(store.refForAsset(asset, undefined, 'low')).resolves.toMatchObject({
         width: first.width,
         height: first.height,
+      })
+    } finally {
+      database.close()
+    }
+  })
+
+  it('validates and saves session-only images without granting any channel access', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'nxt-image-save-'))
+    roots.push(root)
+    const database = await openMigratedCoreDatabase(':memory:')
+    try {
+      const repository = new SqliteCoreRepository(database)
+      const assetService = new AssetService(repository, path.join(root, 'assets'))
+      const store = new NekroAssetAttachmentStore(new Context(), {
+        assets: repository,
+        assetService,
+        requestImageRoot: path.join(root, 'request-images'),
+      })
+      const pngBytes = new Uint8Array(
+        await sharp({ create: { width: 4, height: 3, channels: 3, background: '#3a7' } })
+          .png()
+          .toBuffer(),
+      )
+      const gifBytes = new Uint8Array(Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64'))
+      const channelId = ChannelIdSchema.parse('chn_SESSIONONLY')
+
+      const pngRef = await store.saveImage({ data: pngBytes, mediaType: 'image/png', name: 'nested/sample.png' })
+      expect(pngRef).toMatchObject({ mediaType: 'image/png', width: 4, height: 3, name: 'sample.png' })
+      const decodedPng = parseNekroImageAttachmentId(pngRef.attachmentId)
+      expect(decodedPng).toMatchObject({ detail: 'auto' })
+      expect(repository.canAccessAsset(decodedPng!.assetId, channelId)).toBe(false)
+      expect((await store.readImage(pngRef)).data).toEqual(pngBytes)
+
+      const gifRef = await store.saveImage({ data: gifBytes, mediaType: 'image/gif', name: 'anim.gif' })
+      expect(gifRef).toMatchObject({ mediaType: 'image/gif', width: 1, height: 1, name: 'anim.gif' })
+      const decodedGif = parseNekroImageAttachmentId(gifRef.attachmentId)
+      expect(repository.canAccessAsset(decodedGif!.assetId, channelId)).toBe(false)
+
+      await expect(store.saveImage({ data: new Uint8Array(), mediaType: 'image/png' })).rejects.toMatchObject({
+        name: 'AttachmentError',
+        code: 'INVALID_IMAGE',
+      })
+      await expect(
+        store.saveImage({ data: new TextEncoder().encode('not-a-png'), mediaType: 'image/png' }),
+      ).rejects.toMatchObject({
+        name: 'AttachmentError',
+        code: 'INVALID_IMAGE',
+      })
+      await expect(store.saveImage({ data: pngBytes.subarray(0, 24), mediaType: 'image/png' })).rejects.toMatchObject({
+        name: 'AttachmentError',
+        code: 'INVALID_IMAGE',
+      })
+      await expect(store.saveImage({ data: pngBytes, mediaType: 'image/jpeg' })).rejects.toMatchObject({
+        name: 'AttachmentError',
+        code: 'IMAGE_TYPE_MISMATCH',
+      })
+      const unsupported: Parameters<typeof store.saveImage>[0] = { data: pngBytes, mediaType: 'image/png' }
+      Reflect.set(unsupported, 'mediaType', 'image/svg+xml')
+      await expect(store.saveImage(unsupported)).rejects.toMatchObject({
+        name: 'AttachmentError',
+        code: 'UNSUPPORTED_IMAGE_TYPE',
       })
     } finally {
       database.close()

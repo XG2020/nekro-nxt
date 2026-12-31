@@ -32,7 +32,10 @@ const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   send_channel_message: '发送频道消息',
   finish_channel_turn: '结束本轮处理',
   web_search: '网页搜索',
+  search_web: 'Google 搜索',
   web_fetch: '获取网页',
+  invoke_subagent: '委派子对话',
+  manage_subagents: '管理子对话',
   conversation_open: '开启子对话',
   conversation_send: '子对话传话',
   conversation_close: '结束子对话',
@@ -181,6 +184,7 @@ export interface ChannelRuntimeProjectionInput {
   readonly performanceTotals?: RuntimePerformanceTotals
   readonly events: readonly RuntimeProjectionEvent[]
   /** Set while the channel waits for a compaction summary before its new session opens. */
+  readonly handoffWait?: NonNullable<ChannelRuntimeProjection['compaction']>['wait']
   readonly newSessionCompactionStartedAt?: number
   /** The last compaction started by hand that failed. */
   readonly compactionFailure?: ChannelRuntimeProjection['compactionFailure']
@@ -805,7 +809,11 @@ export const projectChannelRuntime = (input: ChannelRuntimeProjectionInput): Cha
   }
   const compaction =
     input.newSessionCompactionStartedAt !== undefined
-      ? { kind: 'new-session' as const, startedAt: input.newSessionCompactionStartedAt }
+      ? {
+          kind: 'new-session' as const,
+          startedAt: input.newSessionCompactionStartedAt,
+          ...(input.handoffWait ? { wait: input.handoffWait } : {}),
+        }
       : inSessionCompactionAt !== undefined && input.sessionStatus === 'running'
         ? { kind: 'in-session' as const, startedAt: inSessionCompactionAt }
         : undefined

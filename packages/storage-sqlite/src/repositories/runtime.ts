@@ -459,11 +459,11 @@ export function createRuntimeRepository(
         { behavior: 'immediate' },
       )
     },
-    failEpisode(id): void {
+    failEpisode(id, reason): void {
       if (
         database
           .update(episodes)
-          .set({ status: 'failed' })
+          .set({ status: 'failed', ...(reason ? { closeReason: reason } : {}) })
           .where(and(eq(episodes.id, id), eq(episodes.status, 'opening')))
           .run().changes !== 1
       ) {
@@ -488,9 +488,14 @@ export function createRuntimeRepository(
               createdAt: record.createdAt,
             })
             .run()
-          tx.insert(admissionEvents)
-            .values(record.eventIds.map((eventId, position) => ({ admissionId: record.id, eventId, position })))
-            .run()
+          // Backlog recovery can link more events than one SQLite statement can bind.
+          const batchSize = 1_000
+          for (let offset = 0; offset < record.eventIds.length; offset += batchSize) {
+            const eventIds = record.eventIds.slice(offset, offset + batchSize)
+            tx.insert(admissionEvents)
+              .values(eventIds.map((eventId, index) => ({ admissionId: record.id, eventId, position: offset + index })))
+              .run()
+          }
         },
         { behavior: 'immediate' },
       )

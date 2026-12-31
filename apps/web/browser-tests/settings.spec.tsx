@@ -1592,13 +1592,13 @@ test.describe('settings space', () => {
         'a.example.com, b.example.com',
       )
       await expect(dialog.getByRole('radio', { name: '允许程序读取' })).toBeChecked()
-      await expect(dialog.getByText('智能体运行的程序可以读到原文。')).toBeVisible()
+      await expect(dialog.getByText('获授权的程序能读到原文')).toBeVisible()
       await expect(dialog.getByRole('textbox', { name: '环境变量名', exact: true })).toBeVisible()
       // A value this short cannot be hidden from what the agent reads back.
       await dialog.getByRole('textbox', { name: '值', exact: true }).fill('short')
       await expect(dialog.getByText('少于 8 个字符，无法在智能体的上下文中隐藏。')).toBeVisible()
       await dialog.getByRole('radio', { name: '仅用于网络请求' }).click()
-      await expect(dialog.getByText('智能体运行的程序可以读到原文。')).toHaveCount(0)
+      await expect(dialog.getByText('获授权的程序能读到原文')).toHaveCount(0)
       await expect(dialog.getByRole('textbox', { name: '环境变量名', exact: true })).toHaveCount(0)
       // Who may use it stays collapsed until asked for.
       await expect(dialog.getByRole('radio', { name: '全部智能体' })).toBeHidden()
@@ -2208,7 +2208,7 @@ test.describe('settings space', () => {
     const { page, errors } = await open('/settings/addons/speech')
     try {
       const settings = page.getByRole('region', { name: '云端设置' })
-      await expect(settings).toContainText('在「设置 → 模型」添加 OpenAI 兼容的供应商后，可以在这里选择')
+      await expect(settings).toContainText('在「设置 → 运行引擎 → DSH」添加 OpenAI 兼容的供应商后，可以在这里选择')
       await expect(settings.getByRole('combobox', { name: '云端语音识别的供应商' })).toHaveCount(0)
       await expect(settings.getByRole('textbox', { name: '云端语音识别的模型' })).toBeDisabled()
       await expect(settings.getByRole('button', { name: '清除' })).toHaveCount(0)

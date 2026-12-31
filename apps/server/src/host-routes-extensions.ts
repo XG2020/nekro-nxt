@@ -28,6 +28,7 @@ import path from 'node:path'
 import { z } from 'zod'
 import { DEEPSEEK_HARNESS_VERSION } from './dsh-version.js'
 import {
+  defaultAgentCapabilities,
   assertAuxiliaryImageModel,
   assertReasoningEffort,
   assertCompactionPolicy,
@@ -248,16 +249,7 @@ export function registerExtensionsRoutes({
                   ...parsed.capabilities,
                   commandAccounts: knownAccountGrants(runtime, parsed.capabilities.commandAccounts),
                 }) ??
-                ({
-                  subagents: true,
-                  fileTools: false,
-                  webSearch: (await runtime.host.getWebSearchCapabilityStatus()).available,
-                  dynamicCreation: false,
-                  developmentShell: false,
-                  unrestrictedFileAccess: false,
-                  scheduledTasks: true,
-                  codeRun: false,
-                } as const)
+                (await defaultAgentCapabilities(runtime, parsed.model.provider))
               await assertAuxiliaryImageModel(runtime, parsed.imagePolicy)
               await assertReasoningEffort(runtime, parsed.model)
               await assertCompactionPolicy(runtime, parsed.compaction)
@@ -338,6 +330,7 @@ export function registerExtensionsRoutes({
                   : { communityFeedbackAuto: parsed.communityFeedbackAuto }),
                 ...(parsed.codeRun === undefined ? {} : { codeRun: parsed.codeRun }),
                 ...(parsed.commandNetwork === undefined ? {} : { commandNetwork: parsed.commandNetwork }),
+                ...(parsed.acpHostTools === undefined ? {} : { acpHostTools: parsed.acpHostTools }),
                 ...(parsed.voiceTranscription === undefined ? {} : { voiceTranscription: parsed.voiceTranscription }),
                 ...(parsed.communityDocs === undefined ? {} : { communityDocs: parsed.communityDocs }),
                 ...(parsed.extensionAutonomy === undefined ? {} : { extensionAutonomy: parsed.extensionAutonomy }),

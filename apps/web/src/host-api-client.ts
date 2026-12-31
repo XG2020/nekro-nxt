@@ -211,6 +211,13 @@ export const workspaceApi = {
     callHostApi(HostApiContracts.dismissAttentionBatch, {}, { ids: [...ids], causes: [...causes] }, options),
   getChannelPending: (channelId: string, options?: HostRequestOptions) =>
     callHostApi(HostApiContracts.getChannelPending, { channelId }, undefined, options),
+  retryChannelSession: (channelId: string, expectedAgentId: string, failedAt: number) =>
+    callHostApi(
+      HostApiContracts.retryChannelSession,
+      { channelId },
+      { expectedAgentId, failedAt },
+      { timeoutMs: 105_000 },
+    ),
   stopChannelTask: (channelId: string, expectedEpisodeId?: string, options?: HostRequestOptions) =>
     callHostApi(
       HostApiContracts.stopChannelTask,
@@ -305,6 +312,8 @@ export const workspaceApi = {
     request: HostApiRequest<'updateChannelContextPolicy'>,
     options?: HostRequestOptions,
   ) => callHostApi(HostApiContracts.updateChannelContextPolicy, { channelId }, request, options),
+  skipHandoffSummary: (channelId: string, id: string) =>
+    callHostApi(HostApiContracts.skipHandoffSummary, { channelId }, { id }),
   getChannelRuntimeInput: (channelId: string, messageId: string, options?: HostRequestOptions) =>
     callHostApi(HostApiContracts.getChannelRuntimeInput, { channelId, messageId }, undefined, options),
   getChannelRuntimeContext: (channelId: string, options?: HostRequestOptions) =>

@@ -1,6 +1,6 @@
 ---
 summary: 升级时自动生成的恢复点，以及出问题时怎么恢复。
-ui: [设置 → 存储, 设置 → 关于]
+ui: [设置 → 存储与备份, 设置 → 关于]
 routes: [/settings/about]
 keywords: [升级, 备份, 恢复, 恢复点, 回滚]
 ---
@@ -26,10 +26,10 @@ NekroNXT 通过完整程序包升级。升级前停止旧实例，保留旧程�
 | 内容 | 处理方式 |
 | --- | --- |
 | Core SQLite、存在时的旧 Session SQLite | 使用 SQLite backup API 生成一致性快照，并检查数据库完整性 |
-| JSONL Session、DSH Profile、凭据、插件安装项目 | 复制持久文件，记录大小、校验和与权限 |
+| JSONL Session、DSH Profile、Antigravity 登录与会话、凭据、插件安装项目 | 复制持久文件，记录大小、校验和与权限 |
 | 附件、扩展源码、Spill、智能体工作区、TLS 文件 | 纳入恢复点；外置工作区只覆盖明确配置且属于现有智能体的子目录 |
 | `dsh/shutdown-inbox/` | 纳入恢复点；它是正常关闭期间的待处理消息 journal，不是缓存 |
-| `extension-cache/`、`extension-files/`、`runtimes/`、`tools/`、`dsh/request-images/`、`dsh/pnpm-store/`、`dsh/plugin-staging/`、既有 `backups/` | 排除；前六项可重建（`extension-files/` 是扩展的临时文件和缓存，`runtimes/` 是桌面版下载的编排运行环境，`tools/` 是 Docker 部署中智能体自己安装的工具，恢复后可重新下载或安装），staging 尚未提交，旧备份独立保留；已安装插件及其实际依赖仍备份 |
+| `extension-cache/`、`extension-files/`、`runtimes/`、`tools/`、`dsh/request-images/`、`dsh/pnpm-store/`、`dsh/plugin-staging/`、既有 `backups/` | 排除；前六项可重建（`extension-files/` 是扩展的临时文件和缓存，`runtimes/` 包括桌面版下载的编排运行环境和桌面版或 Docker 版下载的 Antigravity 程序，`tools/` 是 Docker 部署中智能体自己安装的工具，恢复后可重新下载或安装），staging 尚未提交，旧备份独立保留；已安装插件及其实际依赖仍备份 |
 | SQLite WAL/SHM、Unix socket | 不作为普通文件复制；SQLite 已由 backup API 形成快照 |
 | 符号链接 | 保留链接本身，不跟随到未声明的外部目录 |
 
@@ -39,7 +39,7 @@ NekroNXT 通过完整程序包升级。升级前停止旧实例，保留旧程�
 
 ## 备份位置与保留份数
 
-恢复点包含整个数据根，数据较多时每份可能有数 GB。在「设置 → 存储 → 升级前备份」中可以选择：
+恢复点包含整个数据根，数据较多时每份可能有数 GB。在「设置 → 存储与备份 → 升级前备份」中可以选择：
 
 - **保存在数据目录**（默认）：恢复点放在数据根的 `backups/` 中；
 - **保存到其他位置**：填写一个数据根以外的绝对路径，例如外置盘上的目录。恢复时需要这个位置可以访问；修改位置后，已有的恢复点留在原位置；

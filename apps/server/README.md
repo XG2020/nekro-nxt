@@ -66,7 +66,7 @@ DSH Settings 使用现有路径级 mutate 与 Credentials；普通 Cordis Config
 
 ## 模型套餐登录
 
-供应商可以登录账号、使用订阅套餐额度来代替 API 密钥，目前开放 ChatGPT。在“设置 → 模型 → 添加供应商”选择“ChatGPT 套餐（登录账号）”，或在 OpenAI 供应商页把凭据切换为“ChatGPT 套餐”，点“Continue with ChatGPT”完成授权。可以添加多个账号，同一时间使用其中一个。
+供应商可以登录账号、使用订阅套餐额度来代替 API 密钥，目前开放 ChatGPT。在“设置 → 运行引擎 → DSH → 添加供应商”选择“ChatGPT 套餐（登录账号）”，或在 OpenAI 供应商页把凭据切换为“ChatGPT 套餐”，点“Continue with ChatGPT”完成授权。可以添加多个账号，同一时间使用其中一个。
 
 凭据保存在 DSH 凭据文件 `dsh/.credentials.yaml`：正在使用的账号在 `llm-pi-ai/openai`，其他账号在 `nekro-nxt/subscription-openai`。不要把这个文件交给两个同时运行的实例，它们会争用同一个会轮换的刷新令牌。
 
@@ -90,7 +90,7 @@ DSH Settings 使用现有路径级 mutate 与 Credentials；普通 Cordis Config
 
 凭据值由 `SecretRegistry` 统一登记，日志与模型上下文共用这一份。本地凭据目录和 DSH 凭据文档在启动时预先登记，之后保存、解析或轮换的值随用随登；进程环境变量和 `.env` 中的模型密钥在首次解析时登记。`credential-redaction.ts` 在每个 DSH Host 上挂载：工具结果的规范值、渲染内容、错误信息、附加上下文和 `run_code` 子调用记录中的凭据替换为 `[凭据已隐藏]`（原值、标准与 URL 安全 base64、URL 编码形式），替换先于溢出保存，溢出文件里也只有替换后的文本；参数含有凭据或指向凭据目录、DSH 凭据文档的工具调用直接拒绝，命令和程序文本中的路径识别是尽力而为。成员发来的消息在入库前替换，扩展提供的上下文在进入提示词前替换。少于 8 个字符的值只在日志中隐藏。被拒绝的 `run_code` 子调用参数仍原样留在 DSH Session 日志中，运行视图展示时隐藏。
 
-生产容器使用 `/data`，本地由 `NEKRO_DATA` 或宿主参数指定数据根。组合根当前管理 `core.sqlite`、仅用于旧格式归档的 `sessions.sqlite`、`assets/`、`credentials/`、`dsh/`、`extension-data/`、`extension-cache/`、`workspaces/`、`backups/`、`logs/` 和公开入口的 `host/tls/`。Core 拥有 SQLite 格式，DSH Provider 拥有 JSONL Session 格式；Asset Service、本地凭据存储、DSH 服务、Extension Runtime、工作区和 Host 升级/安全入口各自拥有对应目录。`extension-cache/` 与 `dsh/request-images/` 可重建；扩展源码、Spill、工作区和凭据是持久数据，不能按缓存清理。
+生产容器使用 `/data`，本地由 `NEKRO_DATA` 或宿主参数指定数据根。组合根当前管理 `core.sqlite`、仅用于旧格式归档的 `sessions.sqlite`、`assets/`、`credentials/`、`dsh/`、`antigravity/`、`extension-data/`、`extension-cache/`、`workspaces/`、`backups/`、`logs/` 和公开入口的 `host/tls/`。Core 拥有 SQLite 格式，DSH Provider 拥有 JSONL Session 格式；Asset Service、本地凭据存储、DSH 服务、Extension Runtime、工作区和 Host 升级/安全入口各自拥有对应目录。`extension-cache/` 与 `dsh/request-images/` 可重建；扩展源码、Spill、工作区和凭据是持久数据，不能按缓存清理。
 
 SQLite 的 `-wal`、`-shm` 是运行期伴生文件，不是独立数据分区，不得手工移动或删除。自动恢复点覆盖主要数据根的持久文件，包括 JSONL、Profile、凭据、插件项目、扩展源码、Asset、Spill、工作区、TLS 与 `dsh/shutdown-inbox/`；明确配置的外置智能体工作区另列根目录。排除 `backups/`、`logs/`、`extension-cache/`、`dsh/request-images/`、`dsh/plugin-staging/`、`dsh/pnpm-store/` 和 socket；SQLite 主库通过 backup API 快照，符号链接只复制链接本身。
 
@@ -103,3 +103,82 @@ SQLite 的 `-wal`、`-shm` 是运行期伴生文件，不是独立数据分区�
 Spill 由 Server 自有的 DSH `SpillStore` 实现写入 `dataRoot/dsh/spill/`，单 artifact 8 MiB、单 Session 64 MiB、Host 总量 2 GiB；每次写入串行核算，重启后重新扫描现有文件。该目录是持久备份数据，不是 Asset 或 Adapter 路径身份。关闭文件工具后已有 locator 仍有效，但智能体不能自行回读，界面与模型提示会要求先重新授权文件工具。
 
 本地开发统一运行根命令 `pnpm dev`：Web 固定监听 `http://127.0.0.1:4961` 并代理 `127.0.0.1:4960` 的 Server；端口被占用时直接失败，不静默落到另一个地址。默认数据根固定为仓库根的 `data/`，不会随 pnpm 的 package cwd 在 `apps/server/data/` 生成平行数据。workspace 库用 `tsdown --watch --no-clean` 重建，避免并行启动时暂时删除 Server 需要的包入口；Server 用 `tsx watch` 监听自身源码和各库的 `dist/*.mjs`，依赖实现变化后会优雅重启。仓库 `data/` 整体排除在 watch 外：Extension 构建缓存虽然会被 Server 动态导入，但安装、更新或删除这些运行文件不得触发 Server 源码重启。不要分别启动一个长期不重载的 Server 进程，否则可能出现前端/路由已更新而进程内 Core 类仍是旧版本的“半新半旧”状态。`pnpm install` 或 DSH 版本族升级后必须完整重启 Web 与 Server；Vite 对 `?raw` Client bundle 的解析路径会跨普通 HMR 保留，长期进程可能继续从 pnpm store 的旧物理目录加载已不在 lockfile 中的 DSH bundle。改完会触发重载的代码后，必须确认 Web 与 Server 快照仍可访问，不能只看 watch 进程还在；规则见 `docs/06-开发与测试规范.md` §6.1。
+
+## Antigravity 会话驱动
+
+[SessionRouter](src/antigravity/router.ts) 在创建会话时按固定的 AgentRevision 选择驱动。模型引用中的 `nxt:acp:antigravity` 是保留的运行引擎标识，模型编号与思考强度来自 agy。其余模型仍交给 DSH。已有智能体不迁移。切换引擎按不兼容配置换代，收尾和交接仍交给原驱动。内置、群聊与私聊共用 ChannelRuntime、Adapter 和出站处理。只有通信工具产生可见发言。
+
+桌面版本地实例直接运行对应平台的原生 agy，官方 Docker 镜像在同一容器中运行。管理员在「设置 → 运行引擎 → Antigravity」按需安装。[安装器](src/antigravity/local.ts)按平台和架构读取 [Google 最新清单](src/antigravity/release.ts)，校验安装包的 SHA-512，在空白目录里检查 ACP 握手。通过后将程序和本地完整性校验值写入数据根的 `runtimes/antigravity/`。再次启动沿用已安装的程序，不跟随上游自动替换。登录与会话保存在 `antigravity/profile/`，备份、恢复与迁移按凭据处理。每个进程使用独立的临时主目录和工具检查配置，通过回环地址连接 Server。
+
+Linux 使用 Landlock，数据卷需要允许执行程序，内核需要支持限制文件截断。macOS 使用 sandbox-exec 限制文件读写。Windows 使用独立的用户目录和应用数据目录，通过系统自带的 PowerShell 运行工具检查，CLI 进程拥有当前用户的文件访问权限。各平台都通过工具授权限制智能体操作。
+
+源码直接运行的 Server 仍使用外部 Docker 引擎。管理员从仓库根目录运行第一条命令准备镜像和账号卷，再到设置页登录。后两条命令供终端操作。Server 需要能执行 Docker CLI，容器需要能通过 `host.docker.internal` 访问 Server 的回环端口。
+
+```bash
+bash scripts/antigravity.sh prepare
+bash scripts/antigravity.sh login
+bash scripts/antigravity.sh usage
+```
+
+[准备脚本](../../scripts/antigravity.sh)读取 Google 最新清单，校验 SHA-512，候选镜像通过断网 ACP 握手后才更新 `nxt-agy:local`。[账号管理](src/antigravity/account.ts)通过 `POST /api/antigravity/account` 调用固定的登录、状态、退出和额度命令。网页登录使用 `agy login --no-browser`，授权码通过标准输入提交。授权请求五分钟后过期，服务停止时关闭待授权进程。切换先退出再登录，运行中的回复结束前拒绝切换。外部 Docker 模式的账号保存在带专用标签的卷 `nxt-agy-profile`，与本机 agy 和下方试验卷分开。同一 Docker 宿主的多个实例分别设置 `NEKRO_ANTIGRAVITY_PROFILE=nxt-agy-profile-<实例名>`，实例名使用小写字母、数字、下划线和连字符。准备、登录和启动 Server 使用相同的值。一个实例的 Antigravity 智能体共用该账号。
+
+- [驱动](src/antigravity/driver.ts)按需启动 agy，每个活跃 Episode 使用独立的 ACP v1 连接和进程，模型探测另用一个连接。各连接共用实例的账号目录，单个连接超时只关闭自己的进程。轮次结束后最多每五分钟检查一次额度。任一组剩余不超过 10%、账号失效或查询失败时提醒管理员。管理接口 `POST /api/antigravity/options` 通过空会话读取模型和思考强度，不提交推理请求。登录状态和模型选项只保存在服务端内存中，五分钟后再次查看时先显示上次结果，再自动查询。服务启动时，已配置 Antigravity 的智能体会并行检查模型和登录状态。手动刷新会重新查询，切换账号、退出或收到认证失败时使缓存失效。保存智能体的模型配置和恢复会话时实时校验。网络或账号异常时不回退到系统登录或 DSH。
+- [频道输入](src/antigravity/channel.ts)包含人设、频道指令、笔记、成员、时间、引用、标注和唤醒原因。已授权的图片和音频在单次输入中按内容去重，合计上限 4 MiB。切换到新的 ACP 会话后，交接内容随首次输入带入。跨引擎默认直接交接最近 30 条里的已发送及已接收消息摘录和上次摘要，合计最多 6000 字符。可改用 DSH 整理完整摘要或开启全新会话。全新会话不保存交接原文，清空会话时不交接。
+- [工具](src/antigravity/tools.ts)通过回环 HTTP MCP 绑定当前 Episode，按会话轮换凭据。支持发送、结束回应、历史阅读与搜索、文本附件读取、笔记、撤回和戳一戳。`asset_read_text` 按频道授权读取不超过 1 MiB 的 UTF-8 文本。按 Unicode 码点计数，`offset` 从 0 开始，`limit` 默认为 1500，范围 1–1500。用返回的 `nextOffset` 继续读取。[定时任务](src/antigravity/schedule.ts)按智能体权限注册，使用宿主调度器。引擎支持图片时，`asset_inspect_image` 按频道授权读取历史图片，单张最多 4 MiB。agy 拒绝原生文件、命令、网址操作和额外授权请求，仍可联网。
+- [宿主工具](src/index.ts)通过 `mountAcpTools` 为每个 Episode 建立独立 Cordis 上下文，只挂载工具运行时和所需服务。用 `list_nxt_tools` 分页查询已挂载工具，指定 `name` 可查宿主工具和频道工具的参数。标有 `direct` 的频道工具直接调用，其余用 `call_nxt_tool` 传入 `name` 和 `args`。默认提供频道上下文、版本和附件管理。AgentRevision 的 `acpHostTools` 默认关闭，打开后挂载已启用的扩展与 MCP 工具，并按各自授权挂载社区文档、语音转写、工作区文件和命令。工具结果单次最多 32000 个字符。引擎支持图片时，扩展可附上最多 6 张有权读取的预览图，单张最多 1 MiB。运行轨迹仅记录文字和图片占位。命令沿用宿主工作区限制，不开放完整文件访问。只传 `command` 时自动补充命令说明。动态创造、编排模式、DSH 内部压缩和备用模型不在 ACP 中执行。
+- 网页搜索由 AgentRevision 的 `webSearch` 单独授权。Antigravity 主会话通过 `PreToolUse` 检查 `search_web`，只在运行轨迹展示脱敏搜索词和执行状态。子对话不能搜索。ACP 不挂载 DeepSeek 搜索，也不会自动换用其他搜索服务。DSH 的 `web_search` 使用 DeepSeek，兼容单个 `query` 和标准 `queries` 数组。
+- [工具检查线程](src/antigravity/hook-worker.ts)核对主会话的 MCP 调用，轮次结束或取消时同步撤销授权。频道工具在执行前校验所属会话、轮次和授权。检查超时会拒绝调用，并与未授权分开提示。原生工具和子对话由会话驱动检查。
+- [原生子对话](src/antigravity/children.ts)由 agy 委派，沿用 AgentRevision 的 `subagents` 开关和频道子对话列表。agy 在 ACP 上报告 `invoke_subagent` 工具调用，调用完成只表示已委派。每个频道进程只读访问[生命周期 Hooks](src/antigravity/child-hooks.ts)，按本会话的 `rootConversationId` 核对归属，以创建回执关联子会话，再处理模型、上下行汇报及 `Stop`。只允许分析子会话向所属主会话汇报，不为它创建独立的频道 MCP 凭据。子对话停止由引擎管理。
+- 子对话标题、模型和最终汇报保存在 Core 子对话记录中。ACP 日志库的 `child_activity` 按记录保存脱敏的任务和最近 40 条活动，不读取 agy 的私有会话文件。删除、到期清理和清空频道时一起移除。服务重启不恢复子任务。
+- 每轮最多尝试五条不同消息。部分成功或投递不明后停止继续发送。正常结束却缺少必要回执时，最多再请求两次纠正。支持工具执行期间一次原生追加，其他输入在后续轮次处理。实测原请求可先返回 `end_turn`，驱动等追加请求也结束后再结算。[运行时](src/antigravity/projection.ts)在内存中保留近 40 轮的频道输入、工具状态、投递结果和对端报告的上下文占用。详情展示脱敏后的 NXT 输入文本（最多 16000 字符）及工具参数、结果（各最多 4096 字符），不记录 ACP 原始推理。
+- [AcpJournal](../../packages/storage-sqlite/src/acp.ts) 独占数据根的 `antigravity/sessions.sqlite`，持久化会话映射和收件箱，与 Core 一起备份和恢复。排队事件按编号从 Core 重建，已提交但未确认的请求标为 `uncertain`，不自动重放。仅当 `session/resume` 明确返回 `-32002` 时按原版本新建会话，更新映射并提醒。其他错误不自动重建或换引擎。账号卷内的登录、历史和日志需要单独管理，NXT 的备份、清除频道历史和删除智能体都不删除 Docker 卷里的记录。
+
+## Antigravity ACP 会话驱动试验
+
+[试验入口](tests/antigravity/lab.ts)与正式 Server 共用驱动。试验只接收合成输入，使用临时数据根、独立登录卷和 FakeAdapterConnection，所有投递都留在测试环境。
+
+### 离线验证
+
+在仓库根目录运行。脚本模拟 ACP 对端，无需 Docker 和账号。离线用例用受控时钟接入[定时任务](tests/antigravity/schedule.ts)，覆盖任务创建、暂停、恢复、频道隔离及到期唤醒。真实 CLI 试验不启动定时任务。
+
+```bash
+pnpm exec vitest run apps/server/tests/antigravity
+```
+
+### 独立账号和模型选择
+
+真实 CLI 试验需要能通过 `host.docker.internal` 访问本机回环端口的 Docker 环境。先构建工作区依赖。准备脚本使用同一份清单和握手检查，试验镜像为 `nxt-agy-lab:local`。
+
+```bash
+bash apps/server/tests/antigravity/prepare.sh
+pnpm --filter @nekro-nxt/server acp:trial probe
+pnpm --filter @nekro-nxt/server acp:trial login
+pnpm --filter @nekro-nxt/server acp:trial check
+pnpm --filter @nekro-nxt/server acp:trial options
+```
+
+- `probe` 使用断网容器和空白 HOME。预期握手成功，建会话返回 `-32000`。
+- `login` 在终端运行 `agy acp --login`。只在该终端粘贴授权码。试验账号、CLI 日志和会话由 Docker 卷 `nxt-agy-lab-profile` 保留，和系统 agy、NXT 的数据与备份分开。
+- `check` 在独立卷里用 `agy usage` 检查账号，不发送模型请求。Google 要求验证账号时，只在交互终端显示验证链接。能登录、查询额度或创建会话都不能证明推理可用。
+- `options` 创建并关闭一个空会话，打印模型、思考强度和当前值，不提交推理请求。可加 `--model <模型编号>` 和 `--thought-level <强度>`，先切换模型，再根据对端返回的新列表检查思考强度。[配置检查](src/antigravity/model.ts)遇到不支持的值或回读不一致时停止。省略模型时沿用 agy 的选择。
+
+### 真实模型试验
+
+以下三项按需单独运行，都会消耗试验账号额度。遇到明确的登录、账号资格、地区或许可错误会在推理前停止。额度查询超时或结果不明时仍会尝试推理。ACP 请求数不代表计费次数。
+
+```bash
+pnpm --filter @nekro-nxt/server acp:trial live
+pnpm --filter @nekro-nxt/server acp:trial group
+pnpm --filter @nekro-nxt/server acp:trial scenario
+pnpm --filter @nekro-nxt/server acp:trial children
+```
+
+- `live` 在内存 SQLite 上向同一会话提交两次输入。每轮都要正确回复随机口令，且只有一条测试投递和对应的出站历史。结果包含每轮耗时 `elapsedMs` 和按调用 ID 去重的工具失败数 `failedTools`。
+- `group` 提交一次输入，随机口令只保存在文本附件里。验收检查实际投递是否引用了原消息、提及正确成员并写出附件里的口令。
+- `live` 和 `group` 接受与 `options` 相同的模型参数。默认关闭额外纠正请求。加 `--correct` 后，在应答轮次正常结束却缺少通信回执时，最多追加两次纠正请求。投递状态未知时不重试。
+- `children` 在隔离试验卷中真实调用模型，要求一个原生子对话完成验算，核对汇报、结束状态和唯一的虚构频道投递。可用 `--model` 和 `--thought-level` 选择模型与思考强度。
+- [`scenario`](tests/antigravity/scenario.ts) 完整运行提交五次 `session/prompt`。两个虚构频道同时等待观测工具。一个追加更正后只发一条，另一个停止且保留排队消息。随后重建 agy 容器和同一测试进程中的 NXT 运行时，通过 `session/resume` 恢复两条会话并轮换 MCP 凭据。收到新问题后，第二个频道按顺序处理积压消息和追问。两轮都要发回本频道的新代号。
+
+并发试验把 Core 数据和[驱动收件箱](../../packages/storage-sqlite/src/acp.ts)分开写入临时 SQLite 文件，试验退出时清理。恢复时从频道事实和已保存的标注、唤醒原因及回应义务重建排队输入，已提交但结果不明的输入标记为 `uncertain`，不自动重放。远端确认会话丢失时换用新会话，保留排队输入。离线测试另用数据库快照模拟出站已提交、ACP 尚未返回的中断窗口。
+
+容器只读挂载临时权限文件，按 [agy 权限规则](https://antigravity.google/docs/permissions/?tab=cli) 按试验清单放行频道工具。`scenario` 额外放行只返回虚构编号的 `read_observation`。权限文件拒绝命令、文件和网址操作，客户端拒绝额外授权请求。容器仍可联网，试验没有验证真实频道所需的完整隔离。

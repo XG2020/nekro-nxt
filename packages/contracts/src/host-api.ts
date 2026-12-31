@@ -286,6 +286,8 @@ export const HostApiErrorSchema = z
   })
   .strict()
 
+// Reserved, versioned with the agent's model selection. Never registered as a DSH LLM provider.
+export const ANTIGRAVITY_ENGINE = 'nxt:acp:antigravity'
 const AgentModelSchema = z
   .object({
     provider: NonEmptyStringSchema,
@@ -343,7 +345,7 @@ export const ImageUnderstandingPolicyApiSchema = z
           })
           .strict(),
         /** The most images one model request carries; absent means no limit. Optional for older hosts. */
-        maxRequestImages: z.number().int().min(4).max(100).optional(),
+        maxRequestImages: z.number().int().min(1).max(100).optional(),
       })
       .strict(),
     textModel: z.discriminatedUnion('mode', [
@@ -391,6 +393,8 @@ const AgentCapabilitiesSchema = z
     /** Network for commands; absent in older clients means on. */
     commandNetwork: z.boolean().default(true),
     communityFeedbackAuto: z.boolean().default(false),
+    /** Antigravity may invoke enabled extensions and individually granted host tools. */
+    acpHostTools: z.boolean().optional(),
     /** Voice messages reach the agent with a transcript (附加功能 F10). */
     voiceTranscription: z.boolean().default(false),
     /** Looking up the community site's user documentation; absent in older clients means on. */
@@ -587,7 +591,8 @@ export const CompactionSettingsSchema = z
       z.object({ mode: z.literal('custom'), model: AgentModelSchema }).strict(),
     ]),
     /** Past this the new session starts with a fallback note instead of a summary. */
-    timeoutSeconds: z.number().int().min(30).max(900),
+    timeoutSeconds: z.number().int().min(15).max(900),
+    engineHandoff: z.enum(['quick', 'summary', 'fresh']).optional(),
   })
   .strict()
 
@@ -1210,9 +1215,14 @@ export const ChannelRuntimeProjectionSchema = z
     episodeId: EpisodeIdSchema.optional(),
     phase: ChannelRuntimePhaseSchema,
     summary: z.string(),
+    recovery: z.object({ failedAt: z.number().int().nonnegative(), canClear: z.boolean() }).strict().optional(),
     /** A compaction under way: inside the current session, or before a new session opens. */
     compaction: z
-      .object({ kind: z.enum(['in-session', 'new-session']), startedAt: z.number().int().nonnegative() })
+      .object({
+        kind: z.enum(['in-session', 'new-session']),
+        startedAt: z.number().int().nonnegative(),
+        wait: z.object({ id: z.uuid(), model: NonEmptyStringSchema, deadline: z.number().int() }).strict().optional(),
+      })
       .strict()
       .optional(),
     /** The last compaction started by hand that failed, until another one starts. */
@@ -1429,6 +1439,25 @@ export const MessagePacingSettingsSchema = z.object({ pacing: MessagePacingSchem
  * for a separate piece of work, and the host opens scripted ones to check creation candidates. It has its own log
  * and context, and is shown under its channel.
  */
+export const AntigravityChildActivitySchema = z
+  .object({
+    task: z.string().max(4000),
+    model: z.string().max(160).optional(),
+    events: z
+      .array(
+        z
+          .object({
+            at: z.number().int().nonnegative(),
+            kind: z.enum(['report', 'instruction', 'tool', 'failed']),
+            text: z.string().max(4000),
+          })
+          .strict(),
+      )
+      .max(40),
+  })
+  .strict()
+export type AntigravityChildActivity = z.output<typeof AntigravityChildActivitySchema>
+
 export const SubConversationSchema = z
   .object({
     id: SubConversationIdSchema,
@@ -1440,6 +1469,7 @@ export const SubConversationSchema = z
     openedBy: z.enum(['agent', 'host']),
     /** `model`: the agent's model talks in it; `script`: the host plays fixed tool calls. */
     driver: z.enum(['model', 'script']),
+    engine: z.literal('antigravity').optional(),
     status: z.enum(['open', 'closed']),
     closeReason: z.enum(['completed', 'closed-by-agent', 'closed-by-admin', 'failed', 'conversation-ended']).optional(),
     /** What it handed back to the channel's conversation when it ended. */
@@ -1657,6 +1687,7 @@ export const AttentionItemSchema = z
       'turn-failed',
       'authoring-approval',
       'connection-unhealthy',
+      'antigravity-account',
       'agent-model-unavailable',
       'agent-vision-unavailable',
       'logs-unavailable',
@@ -1672,6 +1703,7 @@ export const AttentionItemSchema = z
           'authoring-task',
           'connection',
           'agent',
+          'engine',
           'logs',
           'community-feedback',
           'extension-update',
@@ -1697,6 +1729,7 @@ export const AttentionItemSchema = z
           'resolve-delivery',
           'open-authoring-task',
           'open-connection',
+          'open-antigravity',
           'open-agent',
           'open-logs',
           'open-community-feedback',
@@ -3789,6 +3822,90 @@ export const HostApiContracts = {
     response: z.object({ events: z.array(HostConnectionEventSchema), hasMore: z.boolean() }).strict(),
     error: HostApiErrorSchema,
   }),
+  antigravityAccount: defineContract({
+    method: 'POST',
+    path: '/api/antigravity/account',
+    params: EmptyParamsSchema,
+    request: z.discriminatedUnion('action', [
+      z.object({ action: z.literal('install') }).strict(),
+      z.object({ action: z.literal('status'), refresh: z.boolean().optional() }).strict(),
+      z.object({ action: z.literal('start') }).strict(),
+      z
+        .object({
+          action: z.literal('finish'),
+          id: z.uuid(),
+          code: z
+            .string()
+            .trim()
+            .min(1)
+            .max(4096)
+            .regex(/^[^\s\p{Cc}]+$/u),
+        })
+        .strict(),
+      z.object({ action: z.literal('cancel'), id: z.uuid() }).strict(),
+      z.object({ action: z.literal('logout'), account: NonEmptyStringSchema }).strict(),
+      z.object({ action: z.literal('usage'), account: NonEmptyStringSchema }).strict(),
+    ]),
+    response: z.discriminatedUnion('state', [
+      z
+        .object({
+          state: z.literal('not-installed'),
+          version: NonEmptyStringSchema.optional(),
+          bytes: z.number().int().positive().optional(),
+          received: z.number().int().nonnegative(),
+          installing: z.boolean(),
+          failed: z.boolean(),
+          detail: NonEmptyStringSchema.optional(),
+        })
+        .strict(),
+      z.object({ state: z.literal('signed-out') }).strict(),
+      z
+        .object({
+          state: z.literal('pending'),
+          id: z.uuid(),
+          url: z.url().startsWith('https://accounts.google.com/'),
+          expiresAt: z.number().int(),
+        })
+        .strict(),
+      z
+        .object({
+          state: z.literal('signed-in'),
+          account: NonEmptyStringSchema,
+          recheck: z.boolean().optional(),
+          checkedAt: z.number().int().optional(),
+          stale: z.boolean().optional(),
+          quotas: z
+            .array(
+              z
+                .object({ group: z.string(), name: z.string(), remaining: z.number().min(0).max(1), reset: z.string() })
+                .strict(),
+            )
+            .optional(),
+        })
+        .strict(),
+    ]),
+    error: HostApiErrorSchema,
+  }),
+  antigravityOptions: defineContract({
+    method: 'POST',
+    path: '/api/antigravity/options',
+    params: EmptyParamsSchema,
+    request: z
+      .object({ model: z.string().trim().min(1).max(200).optional(), refresh: z.boolean().optional() })
+      .strict(),
+    response: z
+      .object({
+        models: z.array(NonEmptyStringSchema),
+        model: NonEmptyStringSchema,
+        recheck: z.boolean().optional(),
+        efforts: z.array(NonEmptyStringSchema),
+        effort: z.string().optional(),
+        image: z.boolean(),
+        audio: z.boolean(),
+      })
+      .strict(),
+    error: HostApiErrorSchema,
+  }),
   createAgent: defineContract({
     invalidatesSnapshot: true,
     method: 'POST',
@@ -4004,6 +4121,14 @@ export const HostApiContracts = {
     response: z.object({ channelId: ChannelIdSchema, displayName: z.string().trim().min(1).max(120) }).strict(),
     error: HostApiErrorSchema,
   }),
+  skipHandoffSummary: defineContract({
+    method: 'POST',
+    path: '/api/channels/:channelId/skip-handoff',
+    params: channelParam,
+    request: z.object({ id: z.uuid() }).strict(),
+    response: z.object({ skipped: z.boolean() }).strict(),
+    error: HostApiErrorSchema,
+  }),
   getChannelRuntime: defineContract({
     method: 'GET',
     path: '/api/channels/:channelId/runtime',
@@ -4056,7 +4181,13 @@ export const HostApiContracts = {
     params: subConversationParam,
     request: NoRequestBodySchema,
     // Read from memory while it runs and from its stored log after it ended.
-    response: z.object({ conversation: SubConversationSchema, runtime: ChannelRuntimeProjectionSchema }).strict(),
+    response: z
+      .object({
+        conversation: SubConversationSchema,
+        runtime: ChannelRuntimeProjectionSchema,
+        antigravity: AntigravityChildActivitySchema.optional(),
+      })
+      .strict(),
     error: HostApiErrorSchema,
   }),
   closeSubConversation: defineContract({
@@ -4471,6 +4602,15 @@ export const HostApiContracts = {
     /** `null` returns the channel to the defaults. */
     request: z.object({ policy: ChannelContextPolicySchema.nullable() }).strict(),
     response: ChannelContextPolicyViewSchema,
+    error: HostApiErrorSchema,
+  }),
+  retryChannelSession: defineContract({
+    invalidatesSnapshot: true,
+    method: 'POST',
+    path: '/api/channels/:channelId/session-retry',
+    params: channelParam,
+    request: z.object({ expectedAgentId: AgentIdSchema, failedAt: z.number().int().nonnegative() }).strict(),
+    response: z.object({ ok: z.literal(true) }).strict(),
     error: HostApiErrorSchema,
   }),
   resetChannelContext: defineContract({

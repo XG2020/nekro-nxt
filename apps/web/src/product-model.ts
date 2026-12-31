@@ -115,6 +115,7 @@ export interface AgentSummary {
     readonly commandNetwork: boolean
     readonly communityFeedbackAuto: boolean
     /** Voice messages reach the agent with a transcript. */
+    readonly acpHostTools?: boolean | undefined
     readonly voiceTranscription: boolean
     /** Looking up the user documentation on the community site. */
     readonly communityDocs: boolean
@@ -205,6 +206,7 @@ export interface ChannelRuntimeView {
   readonly episodeId?: string
   readonly phase: AgentRuntimeState
   readonly summary: string
+  readonly recovery?: HostApiResponse<'getChannelRuntime'>['recovery']
   /** A compaction under way, shown as its own row until the summary is written. */
   readonly compaction?: HostApiResponse<'getChannelRuntime'>['compaction']
   /** The last compaction started by hand that failed, until another one starts. */

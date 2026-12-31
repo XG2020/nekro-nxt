@@ -1,3 +1,4 @@
+import { ANTIGRAVITY_ENGINE } from '@nekro-nxt/contracts'
 import { optionalProjection, unavailableImageDiagnostics } from './auxiliary-projections.js'
 import {
   activityDurationMs,
@@ -125,6 +126,7 @@ export class WorkspaceProjections {
   #attentionDirty = false
   #logFailureAt: number | undefined
   readonly #safetyTimer: ReturnType<typeof setInterval>
+  readonly #unsubscribeAlerts: () => void
   readonly #unsubscribeFeedback: () => void
   readonly #unsubscribeSync: () => void
   #disposed = false
@@ -133,6 +135,7 @@ export class WorkspaceProjections {
     this.#runtime = runtime
     this.#broadcast = broadcast
     this.#now = now
+    this.#unsubscribeAlerts = runtime.sessions.subscribeAlerts(() => this.scheduleAttentionCheck())
     this.#unsubscribeFeedback = runtime.feedback.subscribe(() => this.scheduleAttentionCheck())
     this.#unsubscribeSync = runtime.communitySync.subscribe(() => this.scheduleAttentionCheck())
     this.#safetyTimer = setInterval(() => this.scheduleAttentionCheck(), ATTENTION_SAFETY_INTERVAL_MS)
@@ -141,6 +144,7 @@ export class WorkspaceProjections {
 
   dispose(): void {
     this.#disposed = true
+    this.#unsubscribeAlerts()
     this.#unsubscribeFeedback()
     this.#unsubscribeSync()
     clearInterval(this.#safetyTimer)
@@ -468,6 +472,20 @@ export class WorkspaceProjections {
   async #collectAttention(): Promise<AttentionItem[]> {
     const runtime = this.#runtime
     const items: AttentionItem[] = []
+    const alert = runtime.sessions.accountAlert()
+    if (alert && runtime.core.listAgents().some((agent) => agent.revision.model.provider === ANTIGRAVITY_ENGINE)) {
+      items.push({
+        id: 'antigravity:' + alert.code + ':' + alert.at,
+        kind: 'antigravity-account',
+        severity: alert.critical ? 'critical' : 'warning',
+        subject: { kind: 'engine', id: 'antigravity' },
+        related: {},
+        title: 'Antigravity 账号',
+        detail: alert.detail,
+        action: { kind: 'open-antigravity', label: '查看账号' },
+        occurredAt: alert.at,
+      })
+    }
     const now = this.#now()
     if (runtime.logs) {
       const status = runtime.logs.currentStatus()
@@ -583,6 +601,37 @@ export class WorkspaceProjections {
         const binding = runtime.core.listBindings(channel.id)[0]
         if (binding === undefined) continue
         const projection = assembleChannelRuntime(runtime, channel.id, { binding })
+        const failure = runtime.sessions.sessionFailure(channel.id, binding.agentId, projection.episodeId)
+        if (failure) {
+          items.push({
+            id: 'session-open:' + (failure.episodeId ?? channel.id) + ':' + failure.at,
+            kind: 'turn-failed',
+            severity: 'critical',
+            subject: { kind: 'channel', id: channel.id },
+            related: { channelId: channel.id, agentId: binding.agentId },
+            title: channelDisplayName(runtime, channel.id),
+            detail: failure.detail,
+            action: { kind: 'open-channel', label: '查看频道' },
+            occurredAt: failure.at,
+          })
+          continue
+        }
+        const notice = projection.episodeId && runtime.sessions.sessionNotice('acp-' + projection.episodeId)
+        if (notice)
+          items.push({
+            id: 'acp-recovery:' + projection.episodeId + ':' + notice.count + ':' + notice.recovered,
+            kind: 'turn-failed',
+            severity: 'warning',
+            subject: { kind: 'channel', id: channel.id },
+            related: { channelId: channel.id, agentId: binding.agentId },
+            title: channelDisplayName(runtime, channel.id),
+            detail: [
+              notice.recovered ? 'Antigravity 已开始新会话。之前的消息可在频道历史中查看。' : '',
+              notice.count ? '有 ' + notice.count + ' 条请求的结果不明，请先核对频道记录再决定是否重试。' : '',
+            ].join(''),
+            action: { kind: 'open-channel', label: '核对消息' },
+            occurredAt: now,
+          })
         const latest = projection.turns.at(-1)
         if (projection.episodeId === undefined || latest === undefined) continue
         const failed = latest.state === 'error' || latest.state === 'max-tokens' || latest.state === 'interrupted'
@@ -657,6 +706,7 @@ export class WorkspaceProjections {
     for (const commit of runtime.core.listAgents()) {
       const agentId = commit.definition.id
       const name = commit.revision.displayName
+      if (commit.revision.model.provider === ANTIGRAVITY_ENGINE) continue
       const available = models?.some(
         (model) => model.provider === commit.revision.model.provider && model.id === commit.revision.model.model,
       )

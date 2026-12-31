@@ -442,7 +442,10 @@ class MemoryRuntimeRepository implements RuntimeRepository {
   }
   getActiveEpisode(channelId: ChannelId, agentId: AgentId) {
     return [...this.episodes.values()].find(
-      (episode) => episode.channelId === channelId && episode.agentId === agentId && episode.status === 'active',
+      (episode) =>
+        episode.channelId === channelId &&
+        episode.agentId === agentId &&
+        (episode.status === 'active' || episode.status === 'opening'),
     )
   }
   listRecoverableEpisodes() {
@@ -503,8 +506,8 @@ class MemoryRuntimeRepository implements RuntimeRepository {
     this.episodes.set(input.nextEpisode.id, input.nextEpisode)
     this.handoffs.push(input.handoff)
   }
-  failEpisode(id: EpisodeId): void {
-    this.episodes.set(id, { ...this.requiredEpisode(id), status: 'failed' })
+  failEpisode(id: EpisodeId, reason?: 'unrecoverable-session'): void {
+    this.episodes.set(id, { ...this.requiredEpisode(id), status: 'failed', ...(reason ? { closeReason: reason } : {}) })
   }
   createAdmission(record: AdmissionRecord): void {
     this.admissions.set(record.id, record)
@@ -2714,6 +2717,109 @@ describe('ChannelRuntime M1 lane', () => {
     })
   })
 
+  it('expires a stalled opening, retries both messages once and retires the late handle', async () => {
+    let expire: (() => void) | undefined
+    const context = await setup(true, false, undefined, undefined, {
+      timers: {
+        set(callback, ms) {
+          expect(ms).toBe(90_000)
+          expire = callback
+          return callback
+        },
+        clear() {
+          expire = undefined
+        },
+      },
+    })
+    const create = context.sessionDriver.createSession.bind(context.sessionDriver)
+    let release!: (id: string) => void
+    let signal: AbortSignal | undefined
+    const issue = vi.fn()
+    context.sessionDriver.recoveryIssue = issue
+    context.sessionDriver.createSession = (_input, abort) => {
+      signal = abort
+      return new Promise((resolve) => {
+        release = resolve
+      })
+    }
+    const cancel = vi.spyOn(context.sessionDriver, 'cancelSession')
+    const accept = (key: string) =>
+      context.runtime.acceptChannelInbound(inbound(context.connection.id, context.channel.id, key))
+    const first = accept('first')
+    await vi.waitFor(() => expect(expire).toBeDefined())
+    context.sessionDriver.createSession = create
+    const second = accept('second')
+    expire!()
+    await Promise.all([first, second])
+    expect(signal?.aborted).toBe(true)
+    expect(expire).toBeUndefined()
+    expect([...context.runtimeRepository.episodes.values()].map((e) => e.status)).toEqual(['failed', 'active'])
+    expect([...context.runtimeRepository.episodes.values()][0]?.closeReason).toBe('unrecoverable-session')
+    expect(issue.mock.calls[0]?.[2]).toContain('超时')
+    expect(issue).toHaveBeenLastCalledWith(context.channel.id, context.agent.definition.id)
+    expect(context.admissionCalls.map((call) => call.events.map((e) => e.dedupeKey))).toEqual([
+      ['event:first', 'event:second'],
+    ])
+    release('late-fixture')
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledWith('late-fixture', 'unrecoverable-session'))
+    expect(context.admissionCalls).toHaveLength(1)
+    await context.runtime.dispose()
+  })
+
+  it('isolates a broken claimed admission on startup and retries it before newer input', async () => {
+    const c = await setup()
+    const admit = c.sessionDriver.admit.bind(c.sessionDriver)
+    c.sessionDriver.admit = () => Promise.reject(new Error('crash'))
+    await expect(c.runtime.acceptChannelInbound(inbound(c.connection.id, c.channel.id, 'lost'))).rejects.toThrow(
+      'crash',
+    )
+    const claimed = [...c.runtimeRepository.admissions.values()][0]!
+    c.runtimeRepository.admissions.set(claimed.id, {
+      ...claimed,
+      eventIds: [ChannelEventIdSchema.parse('evt_MISSING')],
+    })
+    await c.runtime.dispose()
+    c.sessionDriver.admit = admit
+    const issue = vi.fn()
+    c.sessionDriver.recoveryIssue = issue
+    const runtime = new ChannelRuntime(c.core, c.coreRepository, c.runtimeRepository, c.sessionDriver, {
+      deferAdmission: true,
+      resolveAdapter: () => c.adapter,
+      now: () => 120,
+    })
+    const other = c.core.createChannel({ connectionId: c.connection.id, platformChannelId: 'healthy', kind: 'group' })
+    c.core.createBinding({ channelId: other.id, agentId: c.agent.definition.id, triggerPolicy: 'always' })
+    await runtime.acceptChannelInbound(inbound(c.connection.id, other.id, 'healthy'))
+    await runtime.openAdmission()
+    expect(issue.mock.calls[0]?.[0]).toBe(c.channel.id)
+    expect(issue.mock.calls[0]?.[2]).toContain('未能恢复')
+    expect(c.admissionCalls.map((a) => a.events[0]?.dedupeKey)).toEqual(['event:healthy'])
+    expect(c.runtimeRepository.admissions.get(claimed.id)?.state).toBe('claimed')
+    c.runtimeRepository.admissions.set(claimed.id, claimed)
+    await runtime.acceptChannelInbound(inbound(c.connection.id, c.channel.id, 'new', 121))
+    expect(c.admissionCalls.map((a) => a.events[0]?.dedupeKey)).toEqual(['event:healthy', 'event:lost', 'event:new'])
+    expect(issue).toHaveBeenLastCalledWith(c.channel.id, c.agent.definition.id)
+    await runtime.dispose()
+  })
+
+  it('isolates a backlog driver error but preserves storage errors as startup failures', async () => {
+    const c = await setup(true, false, undefined, undefined, { deferAdmission: true })
+    const create = c.sessionDriver.createSession.bind(c.sessionDriver)
+    const issue = vi.fn()
+    c.sessionDriver.recoveryIssue = issue
+    c.sessionDriver.createSession = () => Promise.reject(new Error('fixture unavailable'))
+    await c.runtime.acceptChannelInbound(inbound(c.connection.id, c.channel.id))
+    await c.runtime.openAdmission()
+    expect(issue).toHaveBeenCalledOnce()
+    c.sessionDriver.createSession = () =>
+      Promise.reject(Object.assign(new Error('fixture database'), { code: 'ERR_SQLITE_ERROR' }))
+    await expect(c.runtime.openAdmission()).rejects.toThrow('Unable to open Channel admission')
+    c.sessionDriver.createSession = create
+    await c.runtime.openAdmission()
+    expect(c.admissionCalls).toHaveLength(1)
+    await c.runtime.dispose()
+  })
+
   it('fails an opening Episode cleanly when Session creation fails, then permits a fresh retry', async () => {
     const context = await setup()
     context.sessionDriver.createSession = () => Promise.reject(new Error('Session unavailable'))
@@ -3241,6 +3347,51 @@ describe('ChannelRuntime M1 lane', () => {
     await expect(context.runtime.recover()).resolves.toMatchObject({ resumedEpisodes: 1 })
     expect(context.runtimeRepository.getEpisode(opening!.id)).toMatchObject({ status: 'active' })
     expect([...context.runtimeRepository.admissions.values()]).toHaveLength(2)
+  })
+
+  it('retries a deferred handoff on the next wake without reconnecting the adapter or replaying prior messages', async () => {
+    const context = await setup()
+    const accept = (key: string, at: number) =>
+      context.runtime.acceptChannelInbound(inbound(context.connection.id, context.channel.id, key, at))
+    await accept('before', 101)
+    context.core.reviseAgent(context.agent.definition.id, context.agent.revision.id, {
+      displayName: '星图',
+      persona: '切换配置',
+      model: { provider: 'fixture', model: 'night' },
+    })
+    let offline = true
+    const create = context.sessionDriver.createSession.bind(context.sessionDriver)
+    const opens: string[] = []
+    context.sessionDriver.createSession = (input) => {
+      opens.push(input.episodeId)
+      expect(input.handoff?.summary).toBe('既有对话压缩摘要')
+      if (offline) return Promise.reject(new SessionModelUnavailableError('无法加载扩展。'))
+      return create(input)
+    }
+    const warnings = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const one = await accept('first', 103)
+      const opening = context.runtimeRepository.getActiveEpisode(context.channel.id, context.agent.definition.id)!
+      expect(opening.status).toBe('opening')
+      expect((await context.runtime.recover()).resumedEpisodes).toBe(0)
+      const two = await accept('second', 104)
+      expect(context.admissionCalls.length).toBe(1)
+      offline = false
+      const three = await accept('third', 105)
+      expect(opens).toEqual(Array(4).fill(opening.id))
+      expect(context.runtimeRepository.handoffs).toHaveLength(1)
+      expect(context.runtimeRepository.getEpisode(opening.id)?.status).toBe('active')
+      expect(context.admissionCalls).toHaveLength(2)
+      expect(context.admissionCalls[1]!.events.map((e) => e.id)).toEqual([
+        one.channelEventId,
+        two.channelEventId,
+        three.channelEventId,
+      ])
+      await context.runtime.openAdmission()
+      expect(context.admissionCalls).toHaveLength(2)
+    } finally {
+      warnings.mockRestore()
+    }
   })
 
   it('reports missing rollover anchors instead of fabricating a new Episode', async () => {

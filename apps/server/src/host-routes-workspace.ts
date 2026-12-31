@@ -1,8 +1,10 @@
+import { AcpConfigError } from './antigravity/model.js'
 import { recognizeCommand } from '@nekro-nxt/contracts'
 import { viewerKeyFromRequest } from './viewer.js'
 import { agentOutboundOrder } from './extension-outbound.js'
 import { expireComposerAssets, uploadComposerAsset, validateComposerAssets } from './channel-composer-assets.js'
 import {
+  ANTIGRAVITY_ENGINE,
   AgentIdSchema,
   AssetIdSchema,
   ChannelIdSchema,
@@ -28,6 +30,7 @@ import {
   assembleChannelToolCall,
 } from './host-queries.js'
 import {
+  defaultAgentCapabilities,
   assertAuxiliaryImageModel,
   assertReasoningEffort,
   assertCompactionPolicy,
@@ -86,6 +89,39 @@ export function registerWorkspaceRoutes({
   broadcastExtensionsChanged,
   projections,
 }: HostRouteContext): () => void {
+  registerRoute({
+    kind: 'exact',
+    path: HostApiContracts.antigravityAccount.path,
+    handler: async (req, res) => {
+      if (req.method !== 'POST') return writeError(res, 405, 'method-not-allowed', 'Method not allowed.')
+      try {
+        const contract = HostApiContracts.antigravityAccount
+        const input = contract.parseRequest(await readJsonBody(req))
+        writeContractJson(res, 200, contract, await runtime.sessions.manageAccount(input))
+      } catch (error) {
+        // Never echo a malformed code, CLI output or OAuth URL in an error.
+        writeError(
+          res,
+          400,
+          'antigravity-account',
+          error instanceof AcpConfigError ? error.message : '账号操作失败，请刷新登录状态后重试。',
+        )
+      }
+    },
+  })
+  registerRoute({
+    kind: 'exact',
+    path: HostApiContracts.antigravityOptions.path,
+    handler: async (req, res) => {
+      if (req.method !== 'POST') return writeError(res, 405, 'method-not-allowed', 'Method not allowed.')
+      const input = HostApiContracts.antigravityOptions.parseRequest(await readJsonBody(req))
+      writeJson(
+        res,
+        200,
+        HostApiContracts.antigravityOptions.parseResponse(await runtime.sessions.options(input.model, input.refresh)),
+      )
+    },
+  })
   const handleExtensionActivationRoute = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const match = /^\/api\/agents\/([^/]+)\/extensions\/([^/]+)\/activation(\/config)?$/.exec(url.pathname)
@@ -406,20 +442,9 @@ export function registerWorkspaceRoutes({
         return
       }
       const defaultCapabilities =
-        parsed.capabilities === undefined
-          ? {
-              subagents: true,
-              fileTools: false,
-              webSearch: (await runtime.host.getWebSearchCapabilityStatus()).available,
-              dynamicCreation: false,
-              developmentShell: false,
-              unrestrictedFileAccess: false,
-              scheduledTasks: true,
-              codeRun: false,
-            }
-          : parsed.capabilities
+        parsed.capabilities ?? (await defaultAgentCapabilities(runtime, parsed.model.provider))
       await assertAuxiliaryImageModel(runtime, parsed.imagePolicy)
-      await assertReasoningEffort(runtime, parsed.model)
+      if (parsed.model.provider !== ANTIGRAVITY_ENGINE) await assertReasoningEffort(runtime, parsed.model)
       await assertCompactionPolicy(runtime, parsed.compaction)
       await assertSubConversationModels(runtime, parsed.subConversationModels)
       await assertFallbackModels(runtime, parsed.model, parsed.fallbackModels)
@@ -611,7 +636,8 @@ export function registerWorkspaceRoutes({
             return
           }
           await assertAuxiliaryImageModel(runtime, parsed.imagePolicy)
-          await assertReasoningEffort(runtime, parsed.model)
+          if (parsed.model.provider === ANTIGRAVITY_ENGINE) await runtime.sessions.validate(parsed.model)
+          else await assertReasoningEffort(runtime, parsed.model)
           await assertCompactionPolicy(runtime, parsed.compaction)
           await assertSubConversationModels(runtime, parsed.subConversationModels)
           await assertFallbackModels(runtime, parsed.model, parsed.fallbackModels)
@@ -636,6 +662,8 @@ export function registerWorkspaceRoutes({
               : { fallbackModels: parseFallbackModels(parsed.fallbackModels) }),
             ...(parsed.aliases === undefined ? {} : { aliases: parsed.aliases }),
           })
+          if (revision.model.provider === ANTIGRAVITY_ENGINE || parsed.model.provider === ANTIGRAVITY_ENGINE)
+            runtime.host.setAgentCompatibility(agentId, true)
           writeJson(res, 200, HostApiContracts.reviseAgent.parseResponse({ currentRevisionId: updated.revision.id }))
           return
         }
@@ -660,6 +688,7 @@ export function registerWorkspaceRoutes({
             : { communityFeedbackAuto: parsed.communityFeedbackAuto }),
           ...(parsed.codeRun === undefined ? {} : { codeRun: parsed.codeRun }),
           ...(parsed.commandNetwork === undefined ? {} : { commandNetwork: parsed.commandNetwork }),
+          ...(parsed.acpHostTools === undefined ? {} : { acpHostTools: parsed.acpHostTools }),
           ...(parsed.voiceTranscription === undefined ? {} : { voiceTranscription: parsed.voiceTranscription }),
           ...(parsed.communityDocs === undefined ? {} : { communityDocs: parsed.communityDocs }),
           ...(parsed.extensionAutonomy === undefined ? {} : { extensionAutonomy: parsed.extensionAutonomy }),
@@ -747,6 +776,7 @@ export function registerWorkspaceRoutes({
       }
       const messageMatch = /^\/api\/channels\/([^/]+)\/messages$/.exec(url.pathname)
       const nameMatch = /^\/api\/channels\/([^/]+)\/display-name$/.exec(url.pathname)
+      const skipMatch = /^\/api\/channels\/([^/]+)\/skip-handoff$/u.exec(url.pathname)
       const runtimeMatch = /^\/api\/channels\/([^/]+)\/runtime$/.exec(url.pathname)
       const toolCallMatch = /^\/api\/channels\/([^/]+)\/runtime\/tools\/([^/]+)$/.exec(url.pathname)
       const runtimeContextMatch = /^\/api\/channels\/([^/]+)\/runtime\/context$/.exec(url.pathname)
@@ -754,6 +784,7 @@ export function registerWorkspaceRoutes({
       const contextPolicyMatch = /^\/api\/channels\/([^/]+)\/context-policy$/.exec(url.pathname)
       const memberNotesMatch = /^\/api\/channels\/([^/]+)\/member-notes(?:\/([^/]+))?$/.exec(url.pathname)
       const runtimeInputMatch = /^\/api\/channels\/([^/]+)\/runtime\/inputs\/([^/]+)$/.exec(url.pathname)
+      const retryMatch = /^\/api\/channels\/([^/]+)\/session-retry$/.exec(url.pathname)
       const contextResetMatch = /^\/api\/channels\/([^/]+)\/context-reset$/.exec(url.pathname)
       const historyPurgeMatch = /^\/api\/channels\/([^/]+)\/history-purge$/.exec(url.pathname)
       const assetMatch = /^\/api\/channels\/([^/]+)\/assets\/([^/]+)$/.exec(url.pathname)
@@ -762,6 +793,7 @@ export function registerWorkspaceRoutes({
       const rawChannelId =
         messageMatch?.[1] ??
         nameMatch?.[1] ??
+        skipMatch?.[1] ??
         runtimeMatch?.[1] ??
         toolCallMatch?.[1] ??
         runtimeContextMatch?.[1] ??
@@ -769,6 +801,7 @@ export function registerWorkspaceRoutes({
         contextPolicyMatch?.[1] ??
         memberNotesMatch?.[1] ??
         runtimeInputMatch?.[1] ??
+        retryMatch?.[1] ??
         contextResetMatch?.[1] ??
         historyPurgeMatch?.[1] ??
         assetMatch?.[1] ??
@@ -812,6 +845,13 @@ export function registerWorkspaceRoutes({
         return
       }
 
+      if (skipMatch) {
+        if (req.method !== 'POST') return writeError(res, 405, 'method-not-allowed', 'Method not allowed.')
+        const contract = HostApiContracts.skipHandoffSummary
+        const { id } = contract.parseRequest(await readJsonBody(req))
+        writeContractJson(res, 200, contract, { skipped: runtime.host.skipHandoffSummary(typedChannelId, id) })
+        return
+      }
       if (runtimeMatch) {
         if (req.method !== 'GET') {
           writeError(res, 405, 'method-not-allowed', 'Method not allowed.')
@@ -1032,6 +1072,27 @@ export function registerWorkspaceRoutes({
             return
           }
           writeError(res, 400, 'history-purge-failed', error instanceof Error ? error.message : String(error))
+        }
+        return
+      }
+
+      if (retryMatch) {
+        if (req.method !== 'POST') {
+          writeError(res, 405, 'method-not-allowed', 'Method not allowed.')
+          return
+        }
+        const contract = HostApiContracts.retryChannelSession
+        try {
+          const { expectedAgentId, failedAt } = contract.parseRequest(await readJsonBody(req))
+          const retried = await runtime.channels.retrySession(typedChannelId, expectedAgentId, () => {
+            const episode = runtime.repository.getActiveEpisode(typedChannelId, expectedAgentId)
+            return runtime.sessions.sessionFailure(typedChannelId, expectedAgentId, episode?.id)?.at === failedAt
+          })
+          if (!retried || runtime.sessions.sessionFailure(typedChannelId, expectedAgentId))
+            writeError(res, 409, 'session-retry-failed', '未能重试，请查看频道的最新状态。')
+          else writeContractJson(res, 200, contract, { ok: true })
+        } catch {
+          writeError(res, 400, 'session-retry-invalid', '无法重试，请刷新后再试。')
         }
         return
       }

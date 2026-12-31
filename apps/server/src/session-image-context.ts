@@ -48,9 +48,9 @@ import type {
   ChannelEventRecord,
 } from '@nekro-nxt/core'
 import { createHash } from 'node:crypto'
-import { open, readFile } from 'node:fs/promises'
+import { open, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
-import sharp from 'sharp'
+import sharp, { type Metadata as SharpMetadata } from 'sharp'
 import { z } from 'zod'
 import type { SessionRegistry } from './session-registry.js'
 import {
@@ -62,6 +62,8 @@ import {
   roomyTarget,
   visibleImageCount,
   type CompactionBudget,
+  type OffloadableSession,
+  type ImageOffloadTarget,
 } from './compaction-pressure.js'
 import { projectTokenUsage } from './token-usage.js'
 import {
@@ -118,8 +120,9 @@ export interface AgentImageDiagnostics {
 export const stillRequestImage = async (
   version: RequestImageAttachment,
   policy: ImageRequestTarget,
+  forceStill = false,
 ): Promise<RequestImageAttachment> => {
-  if (version.mediaType !== 'image/gif') return version
+  if (!forceStill && version.mediaType !== 'image/gif') return version
   const frame = sharp(version.data, { pages: 1 })
   let encoded = await frame.clone().png().toBuffer({ resolveWithObject: true })
   let mediaType: 'image/png' | 'image/webp' = 'image/png'
@@ -143,6 +146,13 @@ export const stillRequestImage = async (
 }
 
 export const DSH_IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
+
+const SUPPORTED_SHARP_IMAGE_FORMATS: Readonly<Record<string, (typeof DSH_IMAGE_MEDIA_TYPES)[number]>> = {
+  png: 'image/png',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+}
 
 export const DshImageMediaTypeSchema = z.enum(DSH_IMAGE_MEDIA_TYPES)
 
@@ -203,7 +213,7 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
   readonly assetService: AssetService
   readonly requestImageRoot: string
   /** Image size by content digest. History projection asks for the same pictures on every step. */
-  private readonly dimensionCache = new Map<string, { readonly width?: number; readonly height?: number }>()
+  private readonly dimensionCache = new Map<string, { readonly width: number; readonly height: number }>()
 
   constructor(
     context: Context,
@@ -216,43 +226,79 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
   }
 
   async validateImage(input: SaveImageAttachment): Promise<void> {
-    const metadata = await sharp(input.data).metadata()
-    if (
-      !metadata.width ||
-      !metadata.height ||
-      metadata.width > this.imageLimits.maxImageDimension ||
-      metadata.height > this.imageLimits.maxImageDimension ||
-      metadata.width * metadata.height > this.imageLimits.maxImagePixels
-    ) {
-      throw new Error('Image dimensions are unavailable or exceed the configured limit.')
+    this.validateImageBatch([input])
+    if (input.data.byteLength === 0) {
+      throw new AttachmentError('图片内容为空。', 'INVALID_IMAGE')
+    }
+    if (input.data.byteLength > this.imageLimits.maxImageBytes) {
+      throw new AttachmentError(
+        `图片超过 ${this.imageLimits.maxImageBytes / 1024 / 1024} MB，无法读取。`,
+        'IMAGE_TOO_LARGE',
+      )
+    }
+    const image = sharp(input.data, { failOn: 'error', limitInputPixels: false })
+    let metadata: SharpMetadata
+    try {
+      metadata = await image.metadata()
+    } catch (cause) {
+      throw new AttachmentError('图片内容损坏或不是支持的 PNG、JPEG、WebP、GIF 格式。', 'INVALID_IMAGE', { cause })
+    }
+    const actualMediaType = metadata.format === undefined ? undefined : SUPPORTED_SHARP_IMAGE_FORMATS[metadata.format]
+    if (actualMediaType !== input.mediaType) {
+      throw new AttachmentError('图片格式与声明的类型不一致。', 'IMAGE_TYPE_MISMATCH')
+    }
+    if (!metadata.width || !metadata.height) {
+      throw new AttachmentError('无法读取图片尺寸。', 'INVALID_IMAGE')
+    }
+    if (metadata.width > this.imageLimits.maxImageDimension || metadata.height > this.imageLimits.maxImageDimension) {
+      throw new AttachmentError(
+        `图片尺寸超过 ${this.imageLimits.maxImageDimension}px 上限。`,
+        'IMAGE_DIMENSION_TOO_LARGE',
+      )
+    }
+    if (metadata.width * metadata.height > this.imageLimits.maxImagePixels) {
+      throw new AttachmentError('图片像素数超过上限。', 'IMAGE_TOO_MANY_PIXELS')
+    }
+    try {
+      await image.raw().toBuffer()
+    } catch (cause) {
+      throw new AttachmentError('图片内容已截断或损坏，无法解码。', 'INVALID_IMAGE', { cause })
     }
   }
 
   // Plain private members: Cordis hands out a Proxy of this service, which cannot reach `#` fields.
-  private async dimensions(asset: AssetRecord): Promise<{ readonly width?: number; readonly height?: number }> {
-    if (!Number.isSafeInteger(asset.byteSize) || asset.byteSize <= 0) throw new Error('图片资源大小无效。')
-    if (asset.byteSize > this.imageLimits.maxImageBytes) {
-      throw new Error(`图片超过 ${this.imageLimits.maxImageBytes / 1024 / 1024} MB，无法读取。`)
-    }
-    // sharp given a file path keeps the blob open on Windows after it finishes; a buffer leaves no handle behind.
-    const cached = this.dimensionCache.get(asset.contentDigest)
-    if (cached) return cached
+  private async readDimensionData(asset: AssetRecord) {
     const file = await open(this.assetService.blobPath(asset), 'r')
-    let data: Buffer
     try {
       const info = await file.stat()
       if (!info.isFile() || info.size !== asset.byteSize) throw new Error('图片文件大小与资源记录不一致。')
-      data = Buffer.allocUnsafe(info.size)
+      const data = Buffer.allocUnsafe(info.size)
       let offset = 0
       while (offset < data.byteLength) {
         const { bytesRead } = await file.read(data, offset, data.byteLength - offset, offset)
         if (bytesRead === 0) throw new Error('图片文件大小与资源记录不一致。')
         offset += bytesRead
       }
+      return data
     } finally {
       await file.close()
     }
+  }
+
+  private async dimensions(asset: AssetRecord, verifiedData?: Uint8Array) {
+    if (!Number.isSafeInteger(asset.byteSize) || asset.byteSize <= 0) throw new Error('图片资源大小无效。')
+    if (asset.byteSize > this.imageLimits.maxImageBytes) {
+      throw new Error(`图片超过 ${this.imageLimits.maxImageBytes / 1024 / 1024} MB，无法读取。`)
+    }
+    const cached = this.dimensionCache.get(asset.contentDigest)
+    if (cached) return cached
+    // sharp given a file path keeps the blob open on Windows after it finishes; a buffer leaves no handle behind.
+    const data = verifiedData ?? (await this.readDimensionData(asset))
+    if (data.byteLength !== asset.byteSize) throw new Error('图片文件大小与资源记录不一致。')
+    if (!verifiedData && 'sha256:' + createHash('sha256').update(data).digest('hex') !== asset.contentDigest)
+      throw new Error('图片内容与资源记录不一致。')
     const { width, height } = await sharp(data).metadata()
+    if (!width || !height) throw new Error(`Asset image dimensions are unavailable: ${asset.id}`)
     const dimensions = { width, height }
     const oldest = this.dimensionCache.keys().next()
     if (this.dimensionCache.size >= 4096 && !oldest.done) this.dimensionCache.delete(oldest.value)
@@ -260,8 +306,11 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
     return dimensions
   }
 
-  saveImage(): Promise<ImageAttachmentRef> {
-    return Promise.reject(new Error('NekroNxt images must enter through Asset Service before DSH projection.'))
+  async saveImage(input: SaveImageAttachment): Promise<ImageAttachmentRef> {
+    await this.validateImage(input)
+    // read_image creates a session reference only. Sending still requires a separate channel grant.
+    const { asset } = await this.assetService.prepare({ bytes: input.data })
+    return this.refForAsset(asset, input.name)
   }
 
   async refForAsset(
@@ -269,9 +318,11 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
     name?: string,
     detail: 'low' | 'auto' | 'high' = 'auto',
   ): Promise<ImageAttachmentRef> {
-    const mediaType = DshImageMediaTypeSchema.parse(asset.mediaType)
+    // APNG has a PNG header. Encode its first frame for the model, retaining the original asset.
+    const parsed = DshImageMediaTypeSchema.safeParse(asset.mediaType === 'image/apng' ? 'image/png' : asset.mediaType)
+    if (!parsed.success) throw new Error(`图片 ${asset.id} 的格式暂不支持（${asset.mediaType}）。`)
+    const mediaType = parsed.data
     const metadata = await this.dimensions(asset)
-    if (!metadata.width || !metadata.height) throw new Error(`Asset image dimensions are unavailable: ${asset.id}`)
     return {
       attachmentId: nekroImageAttachmentId(asset.id, effectiveImageDetail(detail)),
       mediaType,
@@ -280,6 +331,55 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
       height: metadata.height,
       ...(name === undefined ? {} : { name: path.basename(name) }),
     }
+  }
+
+  /** A cached size does not prove the blob is still present. Only omit the affected picture. */
+  async projectImage(asset: AssetRecord, name?: string, detail: AttachmentImageDetail = 'auto') {
+    try {
+      if (this.dimensionCache.has(asset.contentDigest)) {
+        const file = await stat(this.assetService.blobPath(asset))
+        if (!file.isFile() || file.size !== asset.byteSize) throw new Error('图片大小不一致。')
+      }
+      return await this.refForAsset(asset, name, detail)
+    } catch (error) {
+      const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT'
+      const reason = missing ? '文件已丢失' : '暂时无法读取'
+      console.warn(`[nekro-nxt] 图片 ${asset.id}（${asset.mediaType}）${reason}`)
+      return { type: 'text' as const, text: `[图片 ${asset.id}，${reason}]` }
+    }
+  }
+
+  /** On resume, drop unavailable images from the model context without changing the channel history. */
+  async offloadUnavailable(session: OffloadableSession, refusedSize = false) {
+    const targets: ImageOffloadTarget[] = []
+    const checked = new Map<AssetId, boolean>()
+    const pictures: ImageOffloadTarget[] = []
+    for (const seq of session.surface.nodes) {
+      const event = session.eventAt(seq)
+      if (event?.type !== 'user/message' && event?.type !== 'tool/result') continue
+      const message = session.deriveEventMessage(event)
+      if (!message) continue
+      const imageIndexes: number[] = []
+      let index = -1
+      for (const block of message.content) {
+        if (block.type !== 'image') continue
+        index++
+        if (block.offloaded) continue
+        const id = parseNekroImageAttachmentId(block.attachment?.attachmentId)?.assetId
+        if (!id) continue
+        if (refusedSize) pictures.push({ seq, imageIndexes: [index] })
+        if (!checked.has(id)) {
+          const asset = this.assets.getAssetById(id)
+          checked.set(id, !!asset && !('type' in (await this.projectImage(asset))))
+        }
+        if (!checked.get(id)) imageIndexes.push(index)
+      }
+      if (imageIndexes.length) targets.push({ seq, imageIndexes })
+    }
+    // A provider's content indices are not session indices. Never guess among several good pictures.
+    if (!targets.length && pictures.length === 1) targets.push(...pictures)
+    if (targets.length) session.append('image/offload', { targets })
+    return targets.length > 0
   }
 
   /** A tool result picture at high detail: the original, at most 2048 px on the long side. */
@@ -315,16 +415,27 @@ export class NekroAssetAttachmentStore extends AttachmentStore {
           ? TOOL_IMAGE_HIGH_DETAIL_MAX_SIDE
           : REQUEST_IMAGE_MAX_SIDE
     const effectivePolicy = { ...policy, width: Math.min(policy.width, side), height: Math.min(policy.height, side) }
-    const stored = await this.readImage(ref, signal)
+    let stored = await this.readImage(ref, signal)
+    const asset = this.assets.getAssetById(decoded.assetId)
+    if (!asset) throw new Error(`Attachment Asset is unavailable: ${ref.attachmentId}`)
+    const { width, height } = await this.dimensions(asset, stored.data)
+    if (width !== ref.width || height !== ref.height) {
+      // DSH trusts the saved dimensions for passthrough and resizes by the source's long edge alone.
+      // Fit the real aspect ratio inside both route bounds, without rewriting history.
+      const scale = Math.min(effectivePolicy.width / width, effectivePolicy.height / height)
+      if (scale > 0 && scale < 1) {
+        effectivePolicy.width = Math.max(1, Math.round(width * scale))
+        effectivePolicy.height = Math.max(1, Math.round(height * scale))
+      }
+      // DSH's variant key omits source dimensions. Avoid reusing a previous oversized upload.
+      stored = { ...stored, ref: { ...ref, width, height, attachmentId: AttachmentId(asset.contentDigest) } }
+    }
     const version = await stillRequestImage(
       await readRequestImageFile(this.requestImageRoot, stored, effectivePolicy, signal),
       effectivePolicy,
+      asset.mediaType === 'image/apng',
     )
-    // The DeepSeek upload index only accepts `sha256:` attachment IDs and drops the whole index when one record
-    // does not match, which re-uploads every image on every step. The variant ID is already computed from the
-    // Asset reference, so only the identity handed to the provider adapter switches to the content digest.
-    const asset = this.assets.getAssetById(decoded.assetId)
-    if (!asset) throw new Error(`Attachment Asset is unavailable: ${ref.attachmentId}`)
+    // The DeepSeek upload index requires sha256: attachment IDs. Preserve the variant key for valid references.
     return { ...version, attachment: { ...version.attachment, attachmentId: AttachmentId(asset.contentDigest) } }
   }
 }
@@ -1314,11 +1425,16 @@ export class SessionImageContext {
           return
         }
         const detail = this.#sessions.get(String(sessionId))?.revision?.imagePolicy.history.detail ?? 'auto'
-        const attachment = await requireNekroAssetAttachmentStore(this.#context.attachments).refForAsset(
+        const attachment = await requireNekroAssetAttachmentStore(this.#context.attachments).projectImage(
           asset,
           alt,
           detail,
         )
+        if ('type' in attachment) {
+          if (imageStats) imageStats.skippedCount++
+          blocks.push(attachment)
+          return
+        }
         blocks.push({ type: 'image', attachment })
         visibleDigests.add(asset.contentDigest)
         if (imageStats) imageStats.injectedCount += 1
