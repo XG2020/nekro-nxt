@@ -130,7 +130,10 @@ async function until(
 }
 
 /** Sign in by pasting the callback URL, the path a browser on another machine takes. */
-async function signIn(subscriptions: SubscriptionLogins): Promise<SubscriptionStatusView> {
+async function signIn(
+  subscriptions: SubscriptionLogins,
+  editCallback?: (callback: URL) => void,
+): Promise<SubscriptionStatusView> {
   await subscriptions.login('openai')
   const waiting = await until(
     subscriptions,
@@ -145,11 +148,115 @@ async function signIn(subscriptions: SubscriptionLogins): Promise<SubscriptionSt
     state: authorize.searchParams.get('state')!,
     client_id: 'issued-client',
   }).toString()
+  editCallback?.(callback)
   subscriptions.answer('openai', waiting.login!.prompt!.id, callback.toString())
   return until(subscriptions, (status) => status.login?.status !== 'running')
 }
 
 describe('subscription sign-in', () => {
+  it.each(['code', 'state', 'client_id'])('identifies a missing %s before contacting OpenAI', async (field) => {
+    const network = openai([])
+    vi.stubGlobal('fetch', network.handler)
+    const { subscriptions } = await host()
+    const done = await signIn(subscriptions, (callback) => callback.searchParams.delete(field))
+    expect(done.login).toMatchObject({
+      status: 'failed',
+      error: '授权回调网址不完整。请重新登录，粘贴浏览器最后跳转到的完整网址。',
+    })
+    expect(network.requests).toHaveLength(0)
+  })
+
+  it.each([
+    ['state', 'another-attempt', '粘贴的网址不是这次登录的回调地址，请重新登录。'],
+    ['error', 'access_denied', 'ChatGPT 登录已取消。'],
+    [
+      'error',
+      'OpenAI OAuth token request failed (403): {"code":"invalid_grant"}',
+      'ChatGPT 未接受这次授权，请重新登录。',
+    ],
+  ] as const)('does not echo or reinterpret a callback %s value', async (field, value, reason) => {
+    const network = openai([])
+    vi.stubGlobal('fetch', network.handler)
+    const { subscriptions } = await host()
+    const done = await signIn(subscriptions, (callback) => callback.searchParams.set(field, value))
+    expect(done.login).toMatchObject({ status: 'failed', error: reason })
+    expect(network.requests).toHaveLength(0)
+  })
+
+  it.each([
+    [403, { error: { code: 'unsupported_country_region_territory', type: 'invalid_request' } }, '当前地区'],
+    [400, { error: 'invalid_grant' }, '授权码已失效'],
+    [401, { code: 'invalid_client' }, '未识别这次登录的应用'],
+    [400, { error: { type: 'invalid_request' } }, '未接受这次登录请求'],
+    [403, { type: 'access_denied' }, '拒绝了这次授权'],
+    [403, { error: { error: 'subscription_sharing_user_not_eligible' } }, '不能把套餐额度用于'],
+    [429, { code: 'insufficient_quota' }, '额度不足'],
+    [429, { error: { code: 'subscription_sharing_usage_limit_exceeded' } }, '套餐的额度已用完'],
+    [403, { code: 'account_deactivated' }, '账号已停用'],
+    [400, { error: { code: 'rate_limit_exceeded' } }, '登录请求过于频繁'],
+    [429, {}, '登录请求过于频繁'],
+    [429, { error: 'invalid_grant' }, '登录请求过于频繁'],
+    [407, { code: 'invalid_client' }, '登录请求被拒绝'],
+    [503, { error: 'invalid_grant' }, '登录服务暂时不可用'],
+  ] as const)('classifies HTTP %i as %o without returning the body', async (status, fields, reason) => {
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(Response.json({ ...fields, message: 'sample-secret?code=ignored access_denied' }, { status })),
+    )
+    const { context, subscriptions } = await host()
+    const done = await signIn(subscriptions)
+    expect(done.login?.status).toBe('failed')
+    expect(done.login?.error).toContain(reason)
+    expect(done.login?.error).toContain(`（HTTP ${status}）`)
+    expect(done.login?.error).not.toMatch(/sample-secret|ignored|access_denied|authorization-code|http:\/\//u)
+    expect(await context.credentials.readRecord(LlmPiAi.recordKeyFor('openai'))).toBeUndefined()
+  })
+
+  it.each([
+    [
+      403,
+      '<html>access_denied OAuth state mismatch invalid_grant sample-secret</html>',
+      'ChatGPT 登录请求被拒绝（HTTP 403）。请检查服务器的网络和代理设置。',
+    ],
+    [
+      400,
+      'OpenAI OAuth token request failed (403): {"error":"invalid_client"}',
+      'ChatGPT 登录请求被拒绝（HTTP 400）。请检查服务器的网络和代理设置。',
+    ],
+    [
+      400,
+      '{"error":{"code":"sample-secret","message":"access_denied"},"error_description":"invalid_grant"}',
+      'ChatGPT 未接受这次授权，请重新登录（HTTP 400）。',
+    ],
+    [
+      400,
+      '{"error":"subscription_sharing_user_not_eligible:sample-secret","code":"constructor"}',
+      'ChatGPT 未接受这次授权，请重新登录（HTTP 400）。',
+    ],
+  ] as const)('limits unrecognized HTTP %i responses to fixed messages', async (status, body, reason) => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(body, { status })))
+    const { subscriptions } = await host()
+    const done = await signIn(subscriptions)
+    expect(done.login?.error).toBe(reason)
+  })
+
+  it.each([
+    ['fetch failed', '服务器无法连接 ChatGPT 登录服务。请检查服务器的网络和代理设置。'],
+    ['prefix OpenAI OAuth token request failed (400): {"error":"invalid_request"}', 'ChatGPT 登录没有完成，请重试。'],
+    ['OpenAI OAuth token request failed (999): access_denied', 'ChatGPT 登录没有完成，请重试。'],
+  ] as const)('does not parse arbitrary exceptions as OAuth responses', async (message, reason) => {
+    vi.stubGlobal('fetch', () => Promise.reject(new TypeError(message, { cause: new Error('sample-secret') })))
+    const { subscriptions } = await host()
+    const done = await signIn(subscriptions)
+    expect(done.login?.error).toBe(reason)
+  })
+
+  it('does not expose unrecognized content from a successful HTTP response', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('<html>sample-secret</html>')))
+    const { subscriptions } = await host()
+    const done = await signIn(subscriptions)
+    expect(done.login?.error).toBe('ChatGPT 登录服务返回的数据无法识别。请检查服务器的网络和代理设置后重试。')
+  })
+
   it('replaces normalized empty model defaults with the account catalog after sign-in', async () => {
     vi.stubGlobal('fetch', openai(['first@example.com']).handler)
     const { subscriptions, profiles } = await host({

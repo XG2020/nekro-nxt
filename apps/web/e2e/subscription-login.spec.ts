@@ -85,6 +85,20 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(page.getByText('ChatGPT 登录已取消。', { exact: true })).toBeVisible()
     await expect(signIn).toBeEnabled()
     await page.screenshot({ path: `.local/subscription-denied-${theme}.png`, animations: 'disabled' })
+
+    // On a remote host the browser cannot reach loopback. A partial pasted URL must fail before token exchange.
+    await signIn.click()
+    await expect(cancel).toBeVisible()
+    await expect.poll(async () => new URL((await openedUrl(page)) || 'http://x').search).not.toBe(second.search)
+    const third = new URL(await openedUrl(page))
+    const incomplete = new URL(third.searchParams.get('redirect_uri')!)
+    incomplete.search = new URLSearchParams({ state: third.searchParams.get('state')! }).toString()
+    await page.getByPlaceholder(incomplete.origin + incomplete.pathname).fill(incomplete.toString())
+    await page.getByRole('button', { name: '提交', exact: true }).click()
+    await expect(page.getByText('授权回调网址不完整。请重新登录，粘贴浏览器最后跳转到的完整网址。')).toBeVisible()
+    await expect(signIn).toBeEnabled()
+    await expect(page.getByPlaceholder(incomplete.origin + incomplete.pathname)).toHaveCount(0)
+    await page.screenshot({ path: `.local/subscription-incomplete-${theme}.png`, animations: 'disabled' })
     expect(failures).toEqual([])
   })
 }

@@ -16,6 +16,7 @@ import {
 } from '@earendil-works/pi-ai'
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai'
 import { z } from 'zod'
+import { describeSubscriptionFailure } from './subscription-failures.js'
 
 /**
  * Signing in with a model subscription instead of an API key.
@@ -209,18 +210,112 @@ const nextLabel = (accounts: readonly Account[]): string => {
 
 class SubscriptionModelDiscoveryError extends Error {}
 
+/** OAuth responses use either a flat error name or an error object. Never interpret descriptions or HTML. */
+const OAuthErrorFields = z.object({
+  code: z.unknown().optional(),
+  type: z.unknown().optional(),
+  error: z.unknown().optional(),
+})
+const LOGIN_UNAVAILABLE = 'ChatGPT 登录服务暂时不可用，请稍后重试。'
+const LOGIN_RATE_LIMITED = 'ChatGPT 登录请求过于频繁，请稍后重试。'
+const LOGIN_REJECTED = 'ChatGPT 登录请求被拒绝。请检查服务器的网络和代理设置。'
+
+function oauthRefusal(code: unknown): string | undefined {
+  switch (code) {
+    case 'unsupported_country_region_territory':
+    case 'unsupported_country':
+    case 'unsupported_region':
+      return 'ChatGPT 暂不支持从当前地区登录。请确认服务器所在地区是否受支持。'
+    case 'invalid_grant':
+      return 'ChatGPT 授权码已失效。请重新登录，使用这次授权后跳转到的完整网址。'
+    case 'invalid_client':
+      return 'ChatGPT 未识别这次登录的应用。请重新登录，仍然失败时请检查 NekroNXT 是否有更新。'
+    case 'invalid_request':
+      return 'ChatGPT 未接受这次登录请求。请重新登录，粘贴浏览器最后跳转到的完整网址。'
+    case 'access_denied':
+      return 'ChatGPT 拒绝了这次授权。请确认账号或工作区允许授权。'
+    case 'account_deactivated':
+    case 'account_suspended':
+      return '这个 ChatGPT 账号已停用。请检查账号状态或换一个账号。'
+    case 'insufficient_quota':
+    case 'quota_exceeded':
+      return '这个 ChatGPT 账号的额度不足。请检查账号的用量和套餐。'
+    case 'rate_limit_exceeded':
+    case 'rate_limit_error':
+      return LOGIN_RATE_LIMITED
+    case 'server_error':
+    case 'temporarily_unavailable':
+      return LOGIN_UNAVAILABLE
+    default:
+      return typeof code === 'string' && /^subscription_sharing_[a-z_]+$/u.test(code)
+        ? describeSubscriptionFailure(code)
+        : undefined
+  }
+}
+
+function tokenFailure(status: number, body: string): string {
+  if (status >= 500) return LOGIN_UNAVAILABLE
+  if (status === 407 || status < 400) return LOGIN_REJECTED
+  let json: unknown
+  try {
+    json = JSON.parse(body)
+  } catch {
+    // A proxy or the provider's web gateway can reject the request before OAuth sees it.
+  }
+  const response = OAuthErrorFields.safeParse(json).data
+  const nested = OAuthErrorFields.safeParse(response?.error).data
+  for (const code of [nested?.code, response?.code, nested?.error, response?.error, nested?.type, response?.type]) {
+    // HTTP 429 can also mean the account used up its quota.
+    if (
+      status === 429 &&
+      code !== 'insufficient_quota' &&
+      code !== 'quota_exceeded' &&
+      code !== 'subscription_sharing_usage_limit_exceeded'
+    )
+      continue
+    const reason = oauthRefusal(code)
+    if (reason) return reason
+  }
+  if (status === 429) return LOGIN_RATE_LIMITED
+  if (!response || status === 403) return LOGIN_REJECTED
+  return 'ChatGPT 未接受这次授权，请重新登录。'
+}
+
 /** pi-ai's login and refresh messages are English and technical; the page shows these instead. */
 function loginFailure(error: unknown, label: string): string {
   if (error instanceof SubscriptionModelDiscoveryError)
     return `已登录 ${label}，但没能读取模型列表。请点击“获取可用模型”重试。`
   const message = error instanceof Error ? error.message : String(error)
-  if (/Port \d+ is in use/u.test(message))
+  const token = /^OpenAI OAuth token request failed \(([345]\d{2})\): /u.exec(message)
+  if (token) {
+    const reason = tokenFailure(Number(token[1]), message.slice(token[0].length))
+    return reason.replace('。', `（HTTP ${token[1]}）。`)
+  }
+  if (message.startsWith('Port 1455 is in use,'))
     return `${label} 登录需要的本机端口 1455 被占用，可能有另一个登录（例如 Codex 命令行）没有结束。结束后再试。`
-  if (/did not include chatgpt\.tokens\.use\.direct/u.test(message))
+  if (message === 'OpenAI OAuth grant did not include chatgpt.tokens.use.direct')
     return `这个账号没有允许使用 ${label} 套餐额度。请在授权页面允许后重新登录。`
-  if (/state mismatch|callback URL/iu.test(message)) return '粘贴的网址不是这次登录的回调地址，请重新登录。'
-  if (/authorization failed|access_denied/iu.test(message)) return `${label} 登录已取消。`
-  if (/token request failed/u.test(message)) return `${label} 授权没有完成，请重新登录。`
+  if (
+    message === 'Missing authorization code' ||
+    message === 'Missing OAuth state' ||
+    message === 'OpenAI OAuth registration callback did not contain an issued client ID' ||
+    message === 'Paste the full callback URL from the browser'
+  )
+    return '授权回调网址不完整。请重新登录，粘贴浏览器最后跳转到的完整网址。'
+  if (message === 'OAuth state mismatch' || message.startsWith('The pasted callback URL must start with '))
+    return '粘贴的网址不是这次登录的回调地址，请重新登录。'
+  if (message === 'ChatGPT authorization failed: access_denied') return `${label} 登录已取消。`
+  const refused = 'ChatGPT authorization failed: '
+  if (message.startsWith(refused))
+    return oauthRefusal(message.slice(refused.length)) ?? `${label} 未接受这次授权，请重新登录。`
+  if (
+    message === 'fetch failed' ||
+    message === 'terminated' ||
+    (error instanceof Error && error.name === 'TimeoutError')
+  )
+    return `服务器无法连接 ${label} 登录服务。请检查服务器的网络和代理设置。`
+  if (message.startsWith('OpenAI OAuth token response ') || error instanceof SyntaxError)
+    return `${label} 登录服务返回的数据无法识别。请检查服务器的网络和代理设置后重试。`
   return `${label} 登录没有完成，请重试。`
 }
 
